@@ -1,0 +1,50 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = MwSd.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwSd.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwSd_Inst, ACPI\MWSD0001
+
+[MwSd_Inst.NT]
+CopyFiles = MwSd_Files
+
+[MwSd_Files]
+MwSd.sys
+
+[MwSd_Inst.NT.Services]
+AddService = MwSd, 0x00000002, MwSd_Svc
+
+[MwSd_Svc]
+DisplayName    = %Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\MwSd.sys
+LoadOrderGroup = SCSI miniport
+AddReg         = MwSd_Svc_AddReg
+
+[MwSd_Svc_AddReg]
+HKR, "Parameters", "BusType", 0x00010001, 0x0000000C
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Disk = "moto-windows driver disk"
+Desc = "MediaTek SD Host Controller"

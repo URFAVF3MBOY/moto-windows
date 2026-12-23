@@ -1,0 +1,57 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+CatalogFile = MwHid.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwHid.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwHid_Inst, ROOT\MWHD0001
+
+[MwHid_Inst.NT]
+CopyFiles = MwHid_Files
+
+[MwHid_Files]
+MwHid.sys
+
+[MwHid_Inst.NT.HW]
+AddReg = MwHid_HW_AddReg
+
+[MwHid_HW_AddReg]
+HKR,,"UpperFilters",0x00010000,"mshidkmdf"
+
+[MwHid_Inst.NT.Services]
+AddService = MwHid, 0x00000002, MwHid_Svc
+
+[MwHid_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwHid.sys
+
+[MwHid_Inst.NT.Wdf]
+KmdfService = MwHid, MwHid_wdfsect
+
+[MwHid_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek USB Input Device"
+Disk = "moto-windows driver disk"

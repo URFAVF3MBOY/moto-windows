@@ -1,0 +1,62 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = MwGpuKmd.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwGpuKmd.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwGpuKmd_Inst, ACPI\MWGP0001
+
+[MwGpuKmd_Inst.NT]
+FeatureScore = FB
+CopyFiles    = MwGpuKmd_Files
+AddReg       = MwGpuKmd_AddReg
+
+[MwGpuKmd_Files]
+MwGpuKmd.sys
+
+[MwGpuKmd_AddReg]
+HKR,, UserModeDriverName,      0x00010000, MwGpuUmd.dll, MwGpuUmd.dll, MwGpuUmd.dll, MwGpuUmd.dll
+HKR,, InstalledDisplayDrivers, 0x00010000, MwGpuUmd, MwGpuUmd, MwGpuUmd, MwGpuUmd
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, VulkanDriverName,        0x00010000, %11%\pvr_vk.json
+HKR,, OpenGLDriverName,        0x00010000, MwGpuGl.dll
+HKR,, OpenGLVersion,           0x00010001, 1
+HKR,, OpenGLFlags,             0x00010001, 1
+
+[MwGpuKmd_Inst.NT.Services]
+AddService = MwGpuKmd, 0x00000002, MwGpuKmd_Svc
+
+[MwGpuKmd_Svc]
+DisplayName    = %Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\MwGpuKmd.sys
+LoadOrderGroup = Video
+AddReg         = MwGpuKmd_Svc_AddReg
+
+[MwGpuKmd_Svc_AddReg]
+HKR,, MwDisplay, 0x00010001, 1
+HKR,, MwWddm24, 0x00010001, 1
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "Imagination Technologies"
+Disk = "moto-windows driver disk"
+Desc = "Imagination PowerVR BXM-8-256"

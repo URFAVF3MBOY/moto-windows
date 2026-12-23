@@ -1,0 +1,143 @@
+name: Build drivers (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["drivers/**", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwWifiDxe/ConnsysCore.c", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwSdDxe/SdCore.c", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwGpuDxe/GpuCore.c", ".github/workflows/build-touch-driver.yml"]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build MwTouch (test-signed)
+        run: msbuild drivers\MwTouch\MwTouch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwUfs (test-signed)
+        run: msbuild drivers\MwUfs\MwUfs.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwBattery (test-signed)
+        run: msbuild drivers\MwBattery\MwBattery.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwButtons (test-signed)
+        run: msbuild drivers\MwButtons\MwButtons.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwBt (test-signed)
+        run: msbuild drivers\MwBt\MwBt.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwHid (test-signed)
+        run: msbuild drivers\MwHid\MwHid.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwAudio (test-signed)
+        run: msbuild drivers\MwAudio\MwAudio.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwWifi (test-signed)
+        run: msbuild drivers\MwWifi\MwWifi.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwSd (test-signed)
+        run: msbuild drivers\MwSd\MwSd.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwGpu (test-signed)
+        run: msbuild drivers\MwGpu\MwGpu.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build MwPep (CPU speed plug-in, test-signed)
+        run: msbuild drivers\MwPep\MwPep.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Sign MwPep with the WDK's OEM test certificate (winload only loads core platform extensions with it)
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $pfx = Get-ChildItem $kits -Recurse -Filter OEM_Test_Cert_2017.pfx -ErrorAction SilentlyContinue | Select-Object -First 1
+          $ica = Get-ChildItem $kits -Recurse -Filter OEM_Intermediate_Cert_2017.cer -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pfx) { throw "OEM_Test_Cert_2017.pfx not in the WDK" }
+          $signtool = Get-ChildItem "$kits\bin" -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -Last 1
+          $sys = Get-ChildItem drivers\MwPep\ARM64\Release -Recurse -Filter MwPep.sys | Select-Object -First 1
+          "pfx $($pfx.FullName)`nica $($ica.FullName)`nsys $($sys.FullName)"
+          $extra = @(); if ($ica) { $extra = @("/ac", $ica.FullName) }
+          & $signtool.FullName sign /fd sha256 /f $pfx.FullName /p "" @extra $sys.FullName
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+          & $signtool.FullName verify /v /pa $sys.FullName | Select-String "Issued to|Issued by" | Select-Object -First 6
+          exit 0
+      - name: WIL headers for MwWifiCx (the sample's netvadapterlibrary uses them)
+        run: git clone -q --depth 1 https://github.com/microsoft/wil drivers\MwWifiCx\wil
+      - name: Build MwWifiCx (WiFiCx, test-signed)
+        run: msbuild drivers\MwWifiCx\network\wlan\wificx\km\MwWifiCx.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out-bat | Out-Null
+          Copy-Item drivers\MwBattery\ARM64\Release\MwBattery\* out-bat\ -Recurse
+          Get-ChildItem drivers\MwBattery\ARM64\Release -Filter *.cer | Copy-Item -Destination out-bat
+          New-Item -ItemType Directory out-btn | Out-Null
+          Copy-Item drivers\MwButtons\ARM64\Release\MwButtons\* out-btn\ -Recurse
+          Get-ChildItem drivers\MwButtons\ARM64\Release -Filter *.cer | Copy-Item -Destination out-btn
+          New-Item -ItemType Directory out-bt | Out-Null
+          Copy-Item drivers\MwBt\ARM64\Release\MwBt\* out-bt\ -Recurse
+          Get-ChildItem drivers\MwBt\ARM64\Release -Filter *.cer | Copy-Item -Destination out-bt
+          New-Item -ItemType Directory out-hid | Out-Null
+          Copy-Item drivers\MwHid\ARM64\Release\MwHid\* out-hid\ -Recurse
+          Get-ChildItem drivers\MwHid\ARM64\Release -Filter *.cer | Copy-Item -Destination out-hid
+          New-Item -ItemType Directory out-aud | Out-Null
+          Copy-Item drivers\MwAudio\ARM64\Release\MwAudio\* out-aud\ -Recurse
+          Get-ChildItem drivers\MwAudio\ARM64\Release -Filter *.cer | Copy-Item -Destination out-aud
+          New-Item -ItemType Directory out-wifi | Out-Null
+          Copy-Item drivers\MwWifi\ARM64\Release\MwWifi\* out-wifi\ -Recurse
+          Get-ChildItem drivers\MwWifi\ARM64\Release -Filter *.cer | Copy-Item -Destination out-wifi
+          New-Item -ItemType Directory out-wificx | Out-Null
+          $k = "drivers\MwWifiCx\network\wlan\wificx\km"
+          Get-ChildItem $k -Recurse -File -Include *.sys, *.inf, *.cat, *.cer, *.pdb, *.map | Where-Object { $_.FullName -match 'ARM64' } | Copy-Item -Destination out-wificx
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item drivers\MwTouch\ARM64\Release\MwTouch\* out\ -Recurse
+          Get-ChildItem drivers\MwTouch\ARM64\Release -Filter *.cer | Copy-Item -Destination out
+          New-Item -ItemType Directory out-ufs | Out-Null
+          Copy-Item drivers\MwUfs\ARM64\Release\MwUfs\* out-ufs\ -Recurse
+          Get-ChildItem drivers\MwUfs\ARM64\Release -Filter *.cer | Copy-Item -Destination out-ufs
+          New-Item -ItemType Directory out-sd | Out-Null
+          Copy-Item drivers\MwSd\ARM64\Release\MwSd\* out-sd\ -Recurse
+          Get-ChildItem drivers\MwSd\ARM64\Release -Filter *.cer | Copy-Item -Destination out-sd
+          New-Item -ItemType Directory out-gpu | Out-Null
+          Copy-Item drivers\MwGpu\ARM64\Release\MwGpu\* out-gpu\ -Recurse
+          Get-ChildItem drivers\MwGpu\ARM64\Release -Filter *.cer | Copy-Item -Destination out-gpu
+          New-Item -ItemType Directory out-pep | Out-Null
+          Get-ChildItem drivers\MwPep\ARM64\Release -File -Include *.sys, *.pdb, *.cer -Recurse | Copy-Item -Destination out-pep
+          Get-ChildItem out, out-ufs, out-sd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwTouch-arm64
+          path: out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwUfs-arm64
+          path: out-ufs/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwSd-arm64
+          path: out-sd/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwBattery-arm64
+          path: out-bat/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwBt-arm64
+          path: out-bt/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwHid-arm64
+          path: out-hid/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwAudio-arm64
+          path: out-aud/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwButtons-arm64
+          path: out-btn/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwWifi-arm64
+          path: out-wifi/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwWifiCx-arm64
+          path: out-wificx/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwPep-arm64
+          path: out-pep/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwGpu-arm64
+          path: out-gpu/

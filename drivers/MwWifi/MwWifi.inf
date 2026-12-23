@@ -1,0 +1,51 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = MwWifi.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwWifi.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwWifi_Inst, ACPI\MWWF0001
+
+[MwWifi_Inst.NT]
+CopyFiles = MwWifi_Files
+
+[MwWifi_Files]
+MwWifi.sys
+
+[MwWifi_Inst.NT.Services]
+AddService = MwWifi, 0x00000002, MwWifi_Svc
+
+[MwWifi_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwWifi.sys
+
+[MwWifi_Inst.NT.Wdf]
+KmdfService = MwWifi, MwWifi_wdfsect
+
+[MwWifi_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek MT6631 Wireless Interface"
+Disk = "moto-windows driver disk"

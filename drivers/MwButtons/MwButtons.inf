@@ -1,0 +1,57 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+CatalogFile = MwButtons.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwButtons.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwButtons_Inst, ACPI\MWBN0001
+
+[MwButtons_Inst.NT]
+CopyFiles = MwButtons_Files
+
+[MwButtons_Files]
+MwButtons.sys
+
+[MwButtons_Inst.NT.HW]
+AddReg = MwButtons_HW_AddReg
+
+[MwButtons_HW_AddReg]
+HKR,,"UpperFilters",0x00010000,"mshidkmdf"
+
+[MwButtons_Inst.NT.Services]
+AddService = MwButtons, 0x00000002, MwButtons_Svc
+
+[MwButtons_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwButtons.sys
+
+[MwButtons_Inst.NT.Wdf]
+KmdfService = MwButtons, MwButtons_wdfsect
+
+[MwButtons_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek MT6363 Button Controller"
+Disk = "moto-windows driver disk"

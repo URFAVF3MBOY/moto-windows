@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 4) in;
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; } o;
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    uint a0 = o.v[i + 64u];
+    uint a1 = o.v[i + 101u];
+    uint a2 = o.v[i + 138u];
+    uint a3 = o.v[i + 175u];
+    uint a4 = o.v[i + 212u];
+    uint a5 = o.v[i + 249u];
+    uint a6 = o.v[i + 286u];
+    uint a7 = o.v[i + 323u];
+    uint a8 = o.v[i + 360u];
+    uint a9 = o.v[i + 397u];
+    uint a10 = o.v[i + 434u];
+    uint a11 = o.v[i + 471u];
+    uint a12 = o.v[i + 508u];
+    uint a13 = o.v[i + 545u];
+    uint a14 = o.v[i + 582u];
+    uint a15 = o.v[i + 619u];
+    o.v[i] = a0 ^ (a1 << 1u) ^ (a2 << 2u) ^ (a3 << 3u) ^ (a4 << 4u) ^ (a5 << 5u) ^ (a6 << 6u) ^ (a7 << 7u) ^ (a8 << 8u) ^ (a9 << 9u) ^ (a10 << 10u) ^ (a11 << 11u) ^ (a12 << 12u) ^ (a13 << 13u) ^ (a14 << 14u) ^ (a15 << 15u);
+}

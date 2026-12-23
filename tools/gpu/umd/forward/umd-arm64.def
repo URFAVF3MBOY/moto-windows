@@ -1,0 +1,4 @@
+LIBRARY MwGpuUmd
+EXPORTS
+  OpenAdapter10=MwGpuUmdA.OpenAdapter10
+  OpenAdapter10_2=MwGpuUmdA.OpenAdapter10_2

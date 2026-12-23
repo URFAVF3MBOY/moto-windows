@@ -1,0 +1,80 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = MwAudio.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwAudio.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwAudio_Inst, ACPI\MWAU0001
+
+[MwAudio_Inst.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = MwAudio_Files
+AddReg    = MwAudio_AddReg
+
+[MwAudio_Files]
+MwAudio.sys
+
+[MwAudio_AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,MwAudio.sys
+HKR,Drivers,SubClasses,,"wave,midi,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%Desc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%Desc%
+
+[MwAudio_Inst.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%, "Wave", MwAudio_Wave
+AddInterface = %KSCATEGORY_RENDER%, "Wave", MwAudio_Wave
+AddInterface = %KSCATEGORY_REALTIME%, "Wave", MwAudio_Wave
+AddInterface = %KSCATEGORY_AUDIO%, "Topology", MwAudio_Topo
+AddInterface = %KSCATEGORY_TOPOLOGY%, "Topology", MwAudio_Topo
+
+[MwAudio_Wave]
+AddReg = MwAudio_Wave_AddReg
+[MwAudio_Wave_AddReg]
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+HKR,,FriendlyName,,%Desc%
+
+[MwAudio_Topo]
+AddReg = MwAudio_Topo_AddReg
+[MwAudio_Topo_AddReg]
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+HKR,,FriendlyName,,%Desc%
+
+[MwAudio_Inst.NT.Services]
+AddService = MwAudio, 0x00000002, MwAudio_Svc
+
+[MwAudio_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwAudio.sys
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek Audio"
+Disk = "moto-windows driver disk"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

@@ -1,0 +1,10 @@
+#pragma once
+#include <stdint.h>
+
+#define MWUSB_VID 0x1209
+#define MWUSB_PID 0x0001
+#define MWUSB_MAXFRAME 16384
+#define MWUSB_CHANS 32
+enum { MWUSB_OPEN = 1, MWUSB_DATA = 2, MWUSB_CLOSE = 3, MWUSB_HELLO = 4 };
+
+#define MWUSB_GUID_STR "{8F3A6C21-5B7E-4D2A-9C41-7E2F1D0A6855}"

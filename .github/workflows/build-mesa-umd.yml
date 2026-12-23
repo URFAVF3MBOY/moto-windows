@@ -1,0 +1,448 @@
+name: Build Mesa d3d10umd + zink (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: Mesa tag or branch
+        default: mesa-25.0.7
+  push:
+    branches: [main]
+    paths: [".github/workflows/build-mesa-umd.yml", "tools/gpu/umd/**"]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, arm64ec]
+    env:
+      MESA_REF: ${{ github.event.inputs.mesa_ref || 'mesa-25.0.7' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        shell: pwsh
+        run: |
+          choco install winflexbison3 -y --no-progress | Out-Null
+          python -m pip install --quiet meson ninja mako pyyaml packaging
+          git clone --depth 1 --branch $env:MESA_REF https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa log -1 --format="mesa %H %s"
+          (Get-Content mesa\meson.build -Raw) -replace "'/we4189',?\s*", '' | Set-Content mesa\meson.build
+          $t = "mesa\src\gallium\targets\d3d10umd\meson.build"
+          (Get-Content $t -Raw) -replace 'driver_swrast', 'driver_swrast, driver_zink, idep_xmlconfig' | Set-Content $t
+          $g = "mesa\src\gallium\targets\d3d10umd\d3d10_gdi.c"
+          $c = Get-Content $g -Raw
+          $c = $c.Replace('#include "softpipe/sp_public.h"', "#include `"softpipe/sp_public.h`"`n#include `"zink/zink_public.h`"")
+          $c = $c.Replace("   if (screen == NULL) {", "   if (screen == NULL && strcmp(driver, `"zink`") == 0)`n      screen = zink_create_screen(winsys, NULL);`n   if (screen == NULL) {")
+          $c = $c.Replace('default_driver = "softpipe";', 'default_driver = "zink";')
+          Set-Content $g $c
+          Select-String -Path $g -Pattern zink
+          $q = "mesa\src\util\u_queue.c"
+          $c = Get-Content $q -Raw
+          $c = $c -replace 'if \(util_barrier_wait\(barrier\)\)\r?\n\s*util_barrier_destroy\(barrier\);', 'util_barrier_wait(barrier);'
+          $c = $c -replace '(?m)^(   free\(fences\);\r?\n\})', ("   util_barrier_destroy(&barrier);`n" + '$1')
+          if ($c -match 'if \(util_barrier_wait\(barrier\)\)' -or $c -notmatch 'util_barrier_destroy\(&barrier\);') { throw "u_queue.c barrier patch did not apply" }
+          Set-Content $q $c
+          $z = "mesa\src\gallium\drivers\zink\zink_compiler.c"
+          $c = Get-Content $z -Raw
+          $n = ([regex]::Matches($c, 'glsl_array_type\(glsl_uint_type\(\), max_(ubo|uniform)_size \* 4, 4\)')).Count
+          $c = $c -replace 'glsl_array_type\(glsl_uint_type\(\), max_(ubo|uniform)_size \* 4, 4\)', 'glsl_array_type(glsl_uint_type(), (max_$1_size ? max_$1_size : 4096) * 4, 4)'
+          if ($n -ne 2) { throw "zink UBO size patch: $n matches" }
+          Set-Content $z $c
+          $ns = "mesa\src\gallium\drivers\zink\nir_to_spirv\nir_to_spirv.c"
+          $c = Get-Content $ns -Raw
+          $o = "   spirv_builder_emit_binding(&ctx->builder, var_id, var->data.driver_location);"
+          $k = ([regex]::Matches($c, [regex]::Escape($o))).Count
+          if ($k -ne 1) { throw "nir_to_spirv: emit_sampler binding line found $k times" }
+          $c = $c.Replace($o, "   spirv_builder_emit_binding(&ctx->builder, var_id, var->data.binding);")
+          $o = "   case nir_intrinsic_load_base_vertex:"
+          $k = ([regex]::Matches($c, [regex]::Escape($o))).Count
+          if ($k -ne 1) { throw "nir_to_spirv: load_base_vertex found $k times" }
+          $c = $c.Replace($o, "   case nir_intrinsic_load_first_vertex:`n$o")
+          $o = "BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX)"
+          $k = ([regex]::Matches($c, [regex]::Escape($o))).Count
+          if ($k -ne 1) { throw "nir_to_spirv: BASE_VERTEX capability test found $k times" }
+          $c = $c.Replace($o, "BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX) ||`n          $o")
+          Set-Content $ns $c
+          Select-String -Path $ns -Pattern 'emit_binding\(&ctx->builder, var_id, var->data.binding\)|FIRST_VERTEX|load_first_vertex'
+          $zc = "mesa\src\gallium\drivers\zink\zink_compiler.c"
+          $c = Get-Content $zc -Raw
+          $o = "   nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));"
+          $k = ([regex]::Matches($c, [regex]::Escape($o))).Count
+          if ($k -ne 1) { throw "zink_compiler: assign_io anchor found $k times" }
+          $c = $c.Replace($o, (Get-Content tools\gpu\umd\mesa\mw_interp.inc -Raw) + $o)
+          Set-Content $zc $c
+          Select-String -Path $zc -Pattern 'mw: interpolation'
+          $n = "mesa\src\gallium\auxiliary\nir\tgsi_to_nir.c"
+          $c = Get-Content $n -Raw
+          $c = $c.Replace("      dst = nir_ddy_fine(b, src[0]);", "      dst = nir_ddy_fine(b, src[0]);`n      break;`n`n   case TGSI_OPCODE_RET:`n      nir_jump(b, nir_jump_return);")
+          $c = $c.Replace("   ttn_add_output_stores(c);", "   nir_lower_returns(c->build.shader);`n   c->build.cursor = nir_after_cf_list(&nir_shader_get_entrypoint(c->build.shader)->body);`n   ttn_add_output_stores(c);")
+          $c = $c.Replace('#include "tgsi/tgsi_from_mesa.h"', '#include "tgsi/tgsi_from_mesa.h"' + "`n" + (Get-Content tools\gpu\umd\mesa\mw_ttn.inc -Raw))
+          $c = $c.Replace("         load = nir_load_vertex_id_zero_base(b);", "         load = nir_isub(b, nir_load_vertex_id(b), nir_load_first_vertex(b));")
+          $c = $c.Replace('      unreachable("bad src file");', '      mw_ttn_log(__LINE__, "source register file %u index %u, read as zeros", file, index);' + "`n" + '      src = nir_src_for_ssa(nir_imm_vec4(b, 0.0f, 0.0f, 0.0f, 0.0f));' + "`n" + '      break;')
+          $c = $c.Replace('unreachable("', 'MW_TTN_UNREACHABLE("')
+          $c = $c.Replace("         assert(!indirect);", "         nir_def *v = nir_load_reg(b, c->temp_regs[index].reg);`n         if (indirect) {`n            nir_def *at = ttn_src_for_indirect(c, indirect);`n            for (unsigned t = index + 1; t <= c->scan->file_max[TGSI_FILE_TEMPORARY]; t++)`n               if (c->temp_regs[t].reg)`n                  v = nir_bcsel(b, nir_ieq_imm(b, at, t - index), nir_load_reg(b, c->temp_regs[t].reg), v);`n         }")
+          $c = $c.Replace("         src = nir_src_for_ssa(nir_load_reg(b, c->temp_regs[index].reg));", "         src = nir_src_for_ssa(v);")
+          $c = $c.Replace('         fprintf(stderr, "unknown TGSI opcode: %s\n",', '         mw_ttn_log(__LINE__, "unknown TGSI opcode %s, left out",')
+          $c = $c.Replace('                 tgsi_get_opcode_name(tgsi_op));', '                 tgsi_get_opcode_name(tgsi_op));' + "`n" + '         return;')
+          Set-Content $n $c
+          Select-String -Path $n -Pattern 'nir_jump_return|nir_lower_returns|mw_ttn_log\(__LINE__|nir_ieq_imm\(b, at|left out|nir_load_first_vertex'
+          $d = "mesa\src\gallium\frontends\d3d10umd\Debug.h"
+          $c = Get-Content $d -Raw
+          $c = $c.Replace("#define st_debug 0", "#define st_debug ST_DEBUG_OLD_TEX_OPS")
+          Set-Content $d $c
+          Select-String -Path $d -Pattern 'define st_debug'
+          $t = "mesa\src\gallium\frontends\d3d10umd\ShaderTGSI.c"
+          $c = Get-Content $t -Raw
+          function Once($c, $o, $n, $what) { $k = ([regex]::Matches($c, [regex]::Escape($o))).Count; if ($k -ne $n) { throw "${what}: '$o' found $k times" }; $c }
+          $c = Once $c "struct Shader_xlate {" 1 "ShaderTGSI"
+          $c = $c.Replace("struct Shader_xlate {", "#define MW_TEX_SLOTS 32`nstruct Shader_xlate {`n   unsigned char mw_tex_samp[MW_TEX_SLOTS];`n   int mw_tex_conflict;`n   unsigned char mw_ret[SHADER_MAX_RESOURCES], mw_declared[SHADER_MAX_RESOURCES], mw_win_decl[MW_TEX_SLOTS], mw_win_int;")
+          $c = Once $c "         sx.resources[res_index].target = target;" 1 "ShaderTGSI"
+          $c = $c.Replace("         sx.resources[res_index].target = target;", "         sx.resources[res_index].target = target;`n         sx.mw_declared[res_index] = 1;`n         sx.mw_ret[res_index] = (unsigned char)trans_dcl_ret_type(opcode.dcl_resource_ret_type[0]);")
+          $c = Once $c "typedef void (*unary_ureg_func)(" 1 "ShaderTGSI"
+          $c = $c.Replace("typedef void (*unary_ureg_func)(", (Get-Content tools\gpu\umd\mesa\mw_tex.inc -Raw) + "`ntypedef void (*unary_ureg_func)(")
+          foreach ($r in @(@("TEX", "MW_TEX4", 2), @("TXL", "MW_TEX4", 2), @("TXB", "MW_TEX4", 1), @("TXD", "MW_TEX6", 1))) {
+             $c = Once $c "ureg_$($r[0])(ureg," $r[2] "ShaderTGSI"
+             $c = $c.Replace("ureg_$($r[0])(ureg,", "$($r[1])(TGSI_OPCODE_$($r[0]), ureg,")
+          }
+          $c = Once $c "ureg_TXF(ureg," 1 "ShaderTGSI"
+          $c = $c.Replace("ureg_TXF(ureg,", "MW_TXF(ureg,")
+          $c = Once $c "         if (!(st_debug & ST_DEBUG_OLD_TEX_OPS)) {" 1 "ShaderTGSI"
+          $c = $c.Replace("         if (!(st_debug & ST_DEBUG_OLD_TEX_OPS)) {", "         {")
+          $c = Once $c "tokens = ureg_get_tokens(ureg, &nr_tokens);" 1 "ShaderTGSI"
+          $c = $c.Replace("tokens = ureg_get_tokens(ureg, &nr_tokens);", "tokens = ureg_get_tokens(ureg, &nr_tokens);`n   mw_tex_register(tokens, sx.mw_tex_samp, sx.mw_tex_conflict);")
+          Set-Content $t $c
+          $t = "mesa\src\gallium\frontends\d3d10umd\State.h"
+          $c = Get-Content $t -Raw
+          $c = Once $c "void *samplers[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];" 1 "State.h"
+          $c = $c.Replace("void *samplers[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];", "void *samplers[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];`n   unsigned char mw_tex_map[PIPE_SHADER_TYPES][32];`n   void *mw_def_sampler;`n   struct ShaderResourceView *mw_big[PIPE_SHADER_TYPES][32];")
+          $c = Once $c "   struct pipe_sampler_view *handle;" 1 "State.h"
+          $c = $c.Replace("   struct pipe_sampler_view *handle;", "   struct pipe_sampler_view *handle;`n#define MW_WIN 7`n   struct pipe_sampler_view *mw_win[MW_WIN];`n   bool mw_int;")
+          $c = Once $c "   bool output_resolved;" 1 "State.h"
+          $c = $c.Replace("   bool output_resolved;", "   bool output_resolved;`n   struct mw_sh_ent *mw_ent;")
+          $c = Once $c "   BOOL vbuffers_changed;" 1 "State.h"
+          $c = $c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct mw_sh_set *mw_sh;")
+          Set-Content $t $c
+          $t = "mesa\src\gallium\frontends\d3d10umd\Shader.cpp"
+          $c = Get-Content $t -Raw
+          $c = Once $c '#include "Debug.h"' 1 "Shader.cpp"
+          $c = $c.Replace('#include "Debug.h"', '#include "Debug.h"' + @"
+
+          extern "C" void mw_tex_map_copy(const void *tokens, unsigned char *out);
+          extern "C" void mw_tex_forget(const void *tokens);
+          void mw_view_add(Device *dev, Resource *r, struct pipe_surface **surf, struct pipe_sampler_view **sv);
+          void mw_view_remove(void *slot);
+          static void
+          mw_bind_samplers(Device *pDevice, enum pipe_shader_type st)
+          {
+             void *eff[PIPE_MAX_SAMPLERS];
+             const unsigned char *m = pDevice->mw_tex_map[st];
+             if (!pDevice->mw_def_sampler) {
+                struct pipe_sampler_state ss;
+                memset(&ss, 0, sizeof ss);
+                ss.wrap_s = ss.wrap_t = ss.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+                ss.min_img_filter = ss.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+                ss.min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
+                ss.max_lod = 1000.0f;
+                ss.seamless_cube_map = 1;
+                pDevice->mw_def_sampler = pDevice->pipe->create_sampler_state(pDevice->pipe, &ss);
+             }
+             for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++) {
+                eff[i] = i < 32 && m[i] && m[i] - 1u < PIPE_MAX_SAMPLERS ? pDevice->samplers[st][m[i] - 1] : pDevice->samplers[st][i];
+                if (!eff[i]) eff[i] = pDevice->mw_def_sampler;
+             }
+             pDevice->pipe->bind_sampler_states(pDevice->pipe, st, 0, PIPE_MAX_SAMPLERS, eff);
+          }
+          static void
+          mw_tex_use(Device *pDevice, enum pipe_shader_type st, D3D10DDI_HSHADER hShader)
+          {
+             Shader *s = CastShader(hShader);
+             mw_tex_map_copy(s ? s->state.tokens : NULL, pDevice->mw_tex_map[st]);
+             mw_bind_samplers(pDevice, st);
+          }
+          "@)
+          $c = Once $c "pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);" 1 "Shader.cpp"
+          $c = $c.Replace("pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);", "(void)pipe; mw_bind_samplers(pDevice, shader_type);")
+          $c = Once $c "   pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);" 2 "Shader.cpp"
+          $c = $c.Replace("   pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);", "   pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);`n   mw_big_create(pipe, pSRView, resource, &desc);`n   mw_view_add(CastDevice(hDevice), CastResource(pCreateSRView->hDrvResource), NULL, &pSRView->handle);")
+          $c = Once $c "                           0, false, sampler_views);" 1 "Shader.cpp"
+          $c = $c.Replace("                           0, false, sampler_views);", "                           0, false, mw_big_views(pDevice, shader_type, Offset, NumViews, phShaderResourceViews, mw_views));")
+          $c = Once $c "   struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];" 1 "Shader.cpp"
+          $c = $c.Replace("   struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];", "   struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];`n   struct pipe_sampler_view *mw_views[PIPE_MAX_SAMPLERS];")
+          $c = Once $c "   pipe_sampler_view_reference(&pSRView->handle, NULL);" 1 "Shader.cpp"
+          $c = $c.Replace("   pipe_sampler_view_reference(&pSRView->handle, NULL);", "   mw_big_destroy(CastDevice(hDevice), pSRView);`n   mw_view_remove(&pSRView->handle);`n   pipe_sampler_view_reference(&pSRView->handle, NULL);")
+          $c = Once $c "SetShaderResources(enum pipe_shader_type shader_type," 1 "Shader.cpp"
+          $c = $c -replace '(?m)^static void\r?\nSetShaderResources\(enum', ((Get-Content tools\gpu\umd\mesa\mw_bigbuf.inc -Raw).Replace('$', '$$') + "`nstatic void`nSetShaderResources(enum")
+          Select-String -InputObject $c -Pattern 'mw_big_views\(Device' | Out-Null; if (-not $c.Contains("mw_big_views(Device *dev")) { throw "Shader.cpp: mw_bigbuf.inc not placed" }
+          $c = Once $c "   pipe->bind_fs_state(pipe, state);" 1 "Shader.cpp"
+          $c = $c.Replace("   pipe->bind_fs_state(pipe, state);", "   pipe->bind_fs_state(pipe, state);`n   mw_tex_use(pDevice, PIPE_SHADER_FRAGMENT, hShader);")
+          $c = Once $c "      ureg_free_tokens(pShader->state.tokens);" 1 "Shader.cpp"
+          $c = $c.Replace("      ureg_free_tokens(pShader->state.tokens);", "      mw_tex_forget(pShader->state.tokens);`n      ureg_free_tokens(pShader->state.tokens);")
+          $c = $c.Replace("`r`n", "`n")
+          $c = Once $c '#include "util/format/u_format.h"' 1 "Shader.cpp"
+          $c = $c.Replace('#include "util/format/u_format.h"', '#include "util/format/u_format.h"' + "`n" + (Get-Content tools\gpu\umd\mesa\mw_shkeep.inc -Raw))
+          foreach ($k in @("VERTEX", "pCode", "vs"), @("FRAGMENT", "pShaderCode", "fs")) {
+             $a = "   pShader->type = PIPE_SHADER_$($k[0]);`n   pShader->output_resolved = true;"
+             $c = Once $c $a 1 "Shader.cpp"
+             $c = $c.Replace($a, "   if (mw_sh_get(CastDevice(hDevice), $($k[1]), PIPE_SHADER_$($k[0]), pShader))`n      return;`n$a")
+             $a = "   pShader->handle = pipe->create_$($k[2])_state(pipe, &pShader->state);"
+             $c = Once $c $a 1 "Shader.cpp"
+             $c = $c.Replace($a, "$a`n   mw_sh_add(CastDevice(hDevice), $($k[1]), pShader);")
+          }
+          $a = "   if (pShader->handle) {`n      switch (pShader->type) {"
+          $c = Once $c $a 1 "Shader.cpp"
+          $c = $c.Replace($a, "   if (mw_sh_drop(CastDevice(hDevice), pShader))`n      return;`n`n$a")
+          Set-Content $t $c
+          Select-String -Path "mesa\src\gallium\frontends\d3d10umd\ShaderTGSI.c" -Pattern 'MW_TEX[46]\(TGSI|mw_tex_register\(tokens'
+          foreach ($s in "mesa\src\gallium\frontends\d3d10umd\Shader.cpp", "mesa\src\gallium\frontends\d3d10umd\Device.cpp") {
+             $c = Get-Content $s -Raw
+             $c = $c -replace 'PIPE_MAX_SHADER_SAMPLER_VIEWS,(\s*0, false)', 'PIPE_MAX_SAMPLERS,$1'
+             Set-Content $s $c
+             Select-String -Path $s -Pattern 'PIPE_MAX_SAMPLERS,'
+          }
+          $v = "mesa\src\gallium\frontends\d3d10umd\InputAssembly.cpp"
+          $c = Get-Content $v -Raw
+          $c = $c.Replace("   static const float dummy[4] = {0.0f, 0.0f, 0.0f, 0.0f};", "   static const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};`n   static struct pipe_resource *dummy;`n   static struct pipe_screen *dummy_screen;`n   if (!dummy || dummy_screen != CastDevice(hDevice)->pipe->screen) {`n      dummy_screen = CastDevice(hDevice)->pipe->screen;`n      dummy = pipe_buffer_create_with_data(CastDevice(hDevice)->pipe, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE, sizeof(zeros), zeros);`n   }")
+          $c = $c.Replace("vb->is_user_buffer = true;", "vb->is_user_buffer = false;")
+          $c = $c.Replace("vb->buffer.user = dummy;", "pipe_resource_reference(&vb->buffer.resource, dummy);")
+          Set-Content $v $c
+          Select-String -Path $v -Pattern 'dummy|is_user_buffer' 
+          $z = "mesa\src\gallium\drivers\zink\zink_context.c"
+          $c = Get-Content $z -Raw
+          $c = $c.Replace("for (unsigned i = 0; i < last_vbo + 1; i++) {", "for (unsigned i = 0; i < last_vbo; i++) {")
+          $c = $c.Replace("`r`n", "`n")
+          $c = $c.Replace("   if (ctx->oom_flush && !ctx->unordered_blitting)`n      flush_batch(ctx, false);`n   else", "   if ((ctx->oom_flush || (!ctx->blitting && mw_part_full(ctx))) && !ctx->unordered_blitting)`n      flush_batch(ctx, false);`n   else")
+          $c = $c.Replace("static void`nzink_set_framebuffer_state(", (Get-Content tools\gpu\umd\mesa\mw_part.inc -Raw).Replace("`r`n", "`n") + "`nstatic void`nzink_set_framebuffer_state(")
+          if (([regex]::Matches($c, "mw_part_full")).Count -lt 2) { throw "mw_part_full: patch point not found" }
+          $o = "         deferred_fence = true;`n      else`n         flush_batch(ctx, true);`n"
+          if (([regex]::Matches($c, [regex]::Escape($o))).Count -ne 1) { throw "zink_flush: patch point not found" }
+          $c = $c.Replace($o, "         deferred_fence = true;`n      else {`n         const bool mw_flip = ctx->mw_signal != NULL;`n         if (mw_flip) {`n            bs->mw_signal = ctx->mw_signal;`n            bs->mw_signal_id = ctx->mw_signal_id;`n            bs->mw_signal_value = ctx->mw_signal_value;`n            ctx->mw_signal = NULL;`n         }`n         flush_batch(ctx, !mw_flip);`n      }`n")
+          $o = "         struct zink_batch_state *last = ctx->last_batch_state;`n         if (last) {`n            sync_flush(ctx, last);`n"
+          if (([regex]::Matches($c, [regex]::Escape($o))).Count -ne 1) { throw "zink_flush: no place for the flush without work" }
+          $c = $c.Replace($o, "         struct zink_batch_state *last = ctx->last_batch_state;`n         if (last && !ctx->mw_signal) {`n            sync_flush(ctx, last);`n")
+          $c = $c + "`n" + (Get-Content tools\gpu\umd\mesa\mw_flip.inc -Raw).Replace("`r`n", "`n")
+          $o = "                     dst->obj->image, dst->layout,`n                     1, &region);`n      zink_cmd_debug_marker_end(ctx, cmdbuf, marker);`n"
+          $k = ([regex]::Matches($c, [regex]::Escape($o))).Count
+          if ($k -ne 1) { throw "zink_context: copy region end found $k times" }
+          $c = $c.Replace($o, $o + "      if (src != dst && cmdbuf == ctx->bs->cmdbuf && dst->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (pdst->bind & PIPE_BIND_SAMPLER_VIEW) &&`n          !dst->fb_bind_count && !dst->image_bind_count[0] && !dst->image_bind_count[1] && !zink_is_swapchain(dst))`n         mw_copied(ctx, pdst);`n")
+          foreach ($r in @(
+             @("void`nzink_batch_rp(struct zink_context *ctx)`n{`n", ((Get-Content tools\gpu\umd\mesa\mw_copyread.inc -Raw).Replace("`r`n", "`n") + "void`nzink_batch_rp(struct zink_context *ctx)`n{`n")),
+             @("   if (ctx->in_rp && !ctx->rp_layout_changed)`n      return;`n   bool in_rp = ctx->in_rp;`n", "   if (ctx->in_rp && !ctx->rp_layout_changed)`n      return;`n   bool in_rp = ctx->in_rp;`n   if (!in_rp && ctx->mw_num_copied && !ctx->blitting && !ctx->unordered_blitting)`n      mw_copied_readable(ctx, true);`n"),
+             @("static void`nzink_context_destroy(struct pipe_context *pctx)`n{`n   struct zink_context *ctx = zink_context(pctx);`n", "static void mw_copied_readable(struct zink_context *ctx, bool emit);`nstatic void`nzink_context_destroy(struct pipe_context *pctx)`n{`n   struct zink_context *ctx = zink_context(pctx);`n   mw_copied_readable(ctx, false);`n"))) {
+             $k = ([regex]::Matches($c, [regex]::Escape($r[0]))).Count
+             if ($k -ne 1) { throw "zink_context: '$($r[0])' found $k times" }
+             $c = $c.Replace($r[0], $r[1])
+          }
+          $zb = "mesa\src\gallium\drivers\zink\zink_batch.c"
+          $b = (Get-Content $zb -Raw).Replace("`r`n", "`n")
+          foreach ($r in @(
+             @("      bs->resource_size += res->obj->size;", "      bs->resource_size += bo->mem ? res->obj->size : bo->base.base.size;"),
+             @("   ctx->bs = get_batch_state(ctx);`n   assert(ctx->bs);", "   struct zink_batch_state *mw_bs = get_batch_state(ctx);`n   if (!mw_bs && ctx->bs) {`n      zink_screen(ctx->base.screen)->device_lost = true;`n      ctx->bs->is_device_lost = true;`n      return;`n   }`n   ctx->bs = mw_bs;`n   assert(ctx->bs);"),
+             @("   cnd_broadcast(&bs->usage.flush);`n`n   p_atomic_set(&bs->fence.submitted, true);", "   cnd_broadcast(&bs->usage.flush);`n   if (bs->mw_signal)`n      bs->mw_signal(bs->mw_signal_id, bs->mw_signal_value);`n   bs->mw_signal = NULL;`n`n   p_atomic_set(&bs->fence.submitted, true);"),
+             @("   zink_reset_batch(ctx);`n", "   zink_reset_batch(ctx);`n   if (ctx->bs->is_device_lost)`n      return;`n"),
+             @("   if (ctx->tc && !ctx->track_renderpasses)`n      tc_driver_internal_flush_notify(ctx->tc);`n   struct zink_batch_state *bs;", "   if (screen->device_lost && ctx->bs == ctx->last_batch_state)`n      return;`n   if (ctx->tc && !ctx->track_renderpasses)`n      tc_driver_internal_flush_notify(ctx->tc);`n   struct zink_batch_state *bs;"))) {
+             $k = ([regex]::Matches($b, [regex]::Escape($r[0]))).Count
+             if ($k -ne 1) { throw "zink_batch: '$($r[0])' found $k times" }
+             $b = $b.Replace($r[0], $r[1])
+          }
+          $b2 = $b.Replace("   /* unref/reset all used resources */`n", "   while (util_dynarray_contains(&bs->mw_dead_fbs, struct zink_framebuffer *))`n      zink_destroy_framebuffer(screen, util_dynarray_pop(&bs->mw_dead_fbs, struct zink_framebuffer *));`n`n   /* unref/reset all used resources */`n")
+          if ($b2 -eq $b) { throw "zink_batch: no place for the dead framebuffers" }
+          $b = $b2
+          $zt = "mesa\src\gallium\drivers\zink\zink_types.h"
+          $zf = "mesa\src\gallium\drivers\zink\zink_framebuffer.c"
+          foreach ($r in @(
+             @($zt, "struct zink_batch_state {`n   struct zink_fence fence;`n", "struct zink_batch_state {`n   struct zink_fence fence;`n   struct util_dynarray mw_dead_fbs;`n   int (*mw_signal)(int, uint64_t);`n   int mw_signal_id;`n   uint64_t mw_signal_value;`n"),
+             @($zt, "   struct zink_framebuffer_state state;`n   VkFramebufferAttachmentImageInfo infos", "   uint64_t mw_used;`n   struct zink_framebuffer_state state;`n   VkFramebufferAttachmentImageInfo infos"),
+             @($zt, "   struct hash_table framebuffer_cache;`n", "   struct hash_table framebuffer_cache;`n   uint64_t mw_fb_clock;`n   struct pipe_resource *mw_copied[8];`n   unsigned mw_num_copied;`n   int (*mw_signal)(int, uint64_t);`n   int mw_signal_id;`n   uint64_t mw_signal_value;`n"),
+             @($zf, "   if (entry)`n      return entry->data;`n", "   if (entry) {`n      ((struct zink_framebuffer *)entry->data)->mw_used = ++ctx->mw_fb_clock;`n      return entry->data;`n   }`n   static unsigned mw_keep;`n   if (!mw_keep) {`n      const char *e = getenv(`"MW_FB_KEEP`");`n      extern bool mw_is_dwm(void);`n      mw_keep = e && atoi(e) > 0 ? atoi(e) : mw_is_dwm() ? 256 : 64;`n   }`n   if (_mesa_hash_table_num_entries(&ctx->framebuffer_cache) >= mw_keep && ctx->bs) {`n      struct hash_entry *old = NULL;`n      hash_table_foreach(&ctx->framebuffer_cache, he) {`n         struct zink_framebuffer *f = he->data;`n         if (f != ctx->framebuffer && (!old || f->mw_used < ((struct zink_framebuffer *)old->data)->mw_used))`n            old = he;`n      }`n      if (old) {`n         struct zink_framebuffer *f = old->data;`n         _mesa_hash_table_remove(&ctx->framebuffer_cache, old);`n         util_dynarray_append(&ctx->bs->mw_dead_fbs, struct zink_framebuffer *, f);`n      }`n   }`n"),
+             @($zf, "   fb = create_framebuffer_imageless(ctx, &state);`n", "   fb = create_framebuffer_imageless(ctx, &state);`n   fb->mw_used = ++ctx->mw_fb_clock;`n"))) {
+             $f = (Get-Content $r[0] -Raw).Replace("`r`n", "`n")
+             $k = ([regex]::Matches($f, [regex]::Escape($r[1]))).Count
+             if ($k -ne 1) { throw "$($r[0]): '$($r[1])' found $k times" }
+             Set-Content $r[0] $f.Replace($r[1], $r[2])
+          }
+          Set-Content $zb $b
+          $zr = "mesa\src\gallium\drivers\zink\zink_resource.c"
+          $zs = "mesa\src\gallium\drivers\zink\zink_screen.c"
+          foreach ($r in @(
+             @($zt, "struct zink_resource_object {`n   struct pipe_reference reference;`n", "struct zink_resource_object {`n   struct pipe_reference reference;`n   struct list_head mw_link;`n   bool mw_pooled;`n   unsigned mw_width, mw_bind, mw_usage, mw_flags;`n"),
+             @($zt, "struct zink_screen {`n   struct pipe_screen base;`n", "struct zink_screen {`n   struct pipe_screen base;`n   simple_mtx_t mw_pool_lock;`n   struct list_head mw_pool;`n   unsigned mw_pool_count;`n   uint64_t mw_pool_bytes;`n   bool mw_pool_closed;`n"),
+             @($zr, "   struct zink_resource_object *obj = CALLOC_STRUCT(zink_resource_object);`n   unsigned max_level = 0;`n", "   struct pipe_resource mw_t;`n   const bool mw_pooled = mw_pool_wants(templ, whandle, modifiers_count, loader_private, user_mem);`n   if (mw_pooled) {`n      mw_t = *templ;`n      mw_t.width0 = mw_pool_width(templ);`n      templ = &mw_t;`n      struct zink_resource_object *mw_o = mw_pool_get(screen, templ);`n      if (mw_o)`n         return mw_o;`n   }`n   struct zink_resource_object *obj = CALLOC_STRUCT(zink_resource_object);`n   unsigned max_level = 0;`n"),
+             @($zr, "   pipe_reference_init(&obj->reference, 1);`n", "   pipe_reference_init(&obj->reference, 1);`n   if (mw_pooled) {`n      obj->mw_pooled = true;`n      obj->mw_width = templ->width0;`n      obj->mw_bind = templ->bind;`n      obj->mw_usage = templ->usage;`n      obj->mw_flags = templ->flags;`n   }`n"),
+             @($zr, "zink_destroy_resource_object(struct zink_screen *screen, struct zink_resource_object *obj)`n{`n", "zink_destroy_resource_object(struct zink_screen *screen, struct zink_resource_object *obj)`n{`n   if (mw_pool_put(screen, obj))`n      return;`n"),
+             @($zr, "   /* this ref must be transferred before rebind or else BOOM */`n   zink_batch_reference_resource_move(ctx, res);`n   res->obj = new_obj;", "   /* this ref must be transferred before rebind or else BOOM */`n   struct zink_resource_object *mw_old = res->obj;`n   if (zink_batch_reference_resource_move(ctx, res))`n      zink_resource_object_reference(screen, &mw_old, NULL);`n   res->obj = new_obj;"),
+             @($zr, "void`ndebug_describe_zink_resource_object(", ((Get-Content tools\gpu\umd\mesa\mw_bufpool.inc -Raw).Replace("`r`n", "`n") + "`nvoid`ndebug_describe_zink_resource_object(")),
+             @($zs, "   zink_bo_deinit(screen);`n", "   mw_pool_fini(screen);`n   zink_bo_deinit(screen);`n"),
+             @($zs, "static void`nzink_destroy_screen(", "void mw_pool_fini(struct zink_screen *screen);`nstatic void`nzink_destroy_screen("))) {
+             $f = (Get-Content $r[0] -Raw).Replace("`r`n", "`n")
+             $k = ([regex]::Matches($f, [regex]::Escape($r[1]))).Count
+             if ($k -ne 1) { throw "$($r[0]): '$($r[1])' found $k times" }
+             Set-Content $r[0] $f.Replace($r[1], $r[2])
+          }
+          if (([regex]::Matches($c, "      bvci.range = clamp;")).Count -ne 1) { throw "zink_context: bvci clamp" }
+          $c = $c.Replace("      bvci.range = clamp;", "      bvci.range = MIN2(clamp, (res->base.b.width0 - bvci.offset) / blocksize * blocksize);")
+          Set-Content $z $c
+          Select-String -Path $z -Pattern 'i < last_vbo' 
+          $st = "mesa\src\gallium\frontends\d3d10umd\State.h"
+          $c = Get-Content $st -Raw
+          $c = $c.Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   D3DKMT_HANDLE mw_alloc;`n   D3DKMT_HANDLE mw_kmResource;`n   HANDLE mw_hRT;`n   uint8_t *mw_cpu;`n   UINT mw_pitch;`n   bool mw_primary, mw_noscan;`n   struct pipe_resource *mw_scan;`n   bool mw_opened;`n   bool mw_direct;`n   void *mw_hostkey;")
+          $c = $c.Replace("   DXGI_DDI_BASE_CALLBACKS *pDXGIBaseCallbacks;", "   DXGI_DDI_BASE_CALLBACKS *pDXGIBaseCallbacks;`n   HANDLE mw_context;`n   D3DKMT_HANDLE mw_pagingQueue;`n   volatile UINT64 *mw_pagingFence;`n   UINT mw_dirty;`n   int mw_flipid;`n   D3DKMT_HANDLE mw_flipfence;`n   UINT64 mw_flipvalue;`n   struct pipe_fence_handle *mw_lastfence;`n   UINT mw_faults;`n   bool mw_faultsKnown;")
+          $c = $c -replace '(?m)^struct Resource\r?$', ('static inline void MwSetErrorAt(D3D10DDI_HDEVICE h, HRESULT hr, const char *file, int line)' + "`n" + '{' + "`n" + '   if (FAILED(hr)) { FILE *f = fopen("C:\\mwgpu\\umd.log", "a"); if (f) { fprintf(f, "%lu: SetError %08lx at %s:%d\n", GetCurrentProcessId(), (unsigned long)hr, file, line); fclose(f); } }' + "`n" + '   SetError(h, hr);' + "`n" + '}' + "`n" + '#define SetError(h, hr) MwSetErrorAt(h, hr, __FILE__, __LINE__)' + "`n`n" + 'struct Resource')
+          Set-Content $st $c
+          Select-String -Path $st -Pattern 'mw_|MwSetErrorAt'
+          $c = Get-Content $st -Raw
+          $c = Once $c "#define SUPPORT_D3D10_1 0" 1 "State.h"
+          Set-Content $st $c.Replace("#define SUPPORT_D3D10_1 0", "#define SUPPORT_D3D10_1 1`n`nstatic inline bool`nmw_d3d100(void)`n{`n   char exe[MAX_PATH] = `"`";`n   GetModuleFileNameA(NULL, exe, sizeof(exe));`n   const char *name = strrchr(exe, '\\');`n   return getenv(`"MW_D3D100`") || (name && !_stricmp(name + 1, `"dwm.exe`"));`n}")
+          $ad = "mesa\src\gallium\frontends\d3d10umd\Adapter.cpp"
+          $c = (Get-Content $ad -Raw).Replace("`r`n", "`n")
+          $c = Once $c "static HRESULT APIENTRY`nGetSupportedVersions(" 1 "Adapter.cpp"
+          $c = $c.Replace("static HRESULT APIENTRY`nGetSupportedVersions(", "static UINT32`nmw_versions(void)`n{`n   return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);`n}`n`nstatic HRESULT APIENTRY`nGetSupportedVersions(")
+          $c = Once $c "       *puEntries < ARRAYSIZE(SupportedDDIInterfaceVersions)) {" 1 "Adapter.cpp"
+          $c = $c.Replace("       *puEntries < ARRAYSIZE(SupportedDDIInterfaceVersions)) {", "       *puEntries < mw_versions()) {")
+          $c = Once $c "   *puEntries = ARRAYSIZE(SupportedDDIInterfaceVersions);" 1 "Adapter.cpp"
+          $c = $c.Replace("   *puEntries = ARRAYSIZE(SupportedDDIInterfaceVersions);", "   *puEntries = mw_versions();")
+          $c = Once $c "             sizeof SupportedDDIInterfaceVersions);" 1 "Adapter.cpp"
+          $c = $c.Replace("             sizeof SupportedDDIInterfaceVersions);", "             mw_versions() * sizeof SupportedDDIInterfaceVersions[0]);")
+          Set-Content $ad $c
+          $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
+          $c = Get-Content $dv -Raw
+          $a = "   DeleteEmptyShader(pDevice, PIPE_SHADER_FRAGMENT, pDevice->empty_fs);"
+          $c = Once $c $a 1 "Device.cpp"
+          $c = $c.Replace($a, "   extern void mw_sh_end(Device *dev);`n   mw_sh_end(pDevice);`n$a")
+          $c = Once $c "return DXGI_STATUS_NO_REDIRECTION;" 1 "Device.cpp"
+          $c = $c.Replace("return DXGI_STATUS_NO_REDIRECTION;", "return mw_d3d100() ? DXGI_STATUS_NO_REDIRECTION : S_OK;")
+          $c = $c.Replace("`r`n", "`n")
+          $c = Once $c "void APIENTRY`nCheckFormatSupport(" 1 "Device.cpp"
+          $c = $c.Replace("void APIENTRY`nCheckFormatSupport(", (Get-Content tools\gpu\umd\mesa\mw_msaa.inc -Raw) + "`nvoid APIENTRY`nCheckFormatSupport(")
+          $c = Once $c "   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,`n                                   PIPE_BIND_RENDER_TARGET)) {" 1 "Device.cpp"
+          $c = $c.Replace("   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,`n                                   PIPE_BIND_RENDER_TARGET)) {", "   *pFormatCaps |= mw_ms_caps(screen, Format);`n`n   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,`n                                   PIPE_BIND_RENDER_TARGET)) {")
+          $c = Once $c "   *pNumQualityLevels = 0;" 1 "Device.cpp"
+          $c = $c.Replace("   *pNumQualityLevels = 0;", "   *pNumQualityLevels = mw_ms_levels(CastPipeContext(hDevice)->screen, Format, SampleCount);")
+          $c = Once $c "pfnResourceConvert = ResourceCopy;" 1 "Device.cpp"
+          $c = Once $c "pfnResourceConvertRegion = ResourceCopyRegion;" 1 "Device.cpp"
+          $c = $c.Replace("pfnResourceConvert = ResourceCopy;", "pfnResourceConvert = pDeviceFuncs->pfnResourceCopy;").Replace("pfnResourceConvertRegion = ResourceCopyRegion;", "pfnResourceConvertRegion = pDeviceFuncs->pfnResourceCopyRegion;")
+          Set-Content $dv $c
+          $rs = "mesa\src\gallium\frontends\d3d10umd\Resource.cpp"
+          $c = Get-Content $rs -Raw
+          if ([regex]::Matches($c, "UINT SrcSubResource,             // IN\r?\n                           DXGI_FORMAT ResolveFormat\)       // IN\r?\n\{\r?\n   LOG_UNSUPPORTED_ENTRYPOINT\(\);").Count -ne 1) { throw "Resource.cpp: no empty ResolveSubResource" }
+          $c = $c -replace "(DXGI_FORMAT ResolveFormat\)       // IN\r?\n\{\r?\n)   LOG_UNSUPPORTED_ENTRYPOINT\(\);", ('$1' + (Get-Content tools\gpu\umd\mesa\mw_resolve.inc -Raw))
+          $c = $c -replace '(?m)^CreateResource\(', 'CreateResource_orig(' -replace '(?m)^DestroyResource\(', 'DestroyResource_orig(' -replace '(?m)^OpenResource\(', 'OpenResource_orig('
+          $c = $c -replace 'PIPE_MAP_WRITE \|\r?\n\s*PIPE_MAP_UNSYNCHRONIZED,', 'PIPE_MAP_WRITE,'
+          Set-Content $rs $c
+          Select-String -Path $rs -Pattern '_orig\(|UNSYNCHRONIZED'
+          $dw = "mesa\src\gallium\frontends\d3d10umd\Draw.cpp"
+          $c = Get-Content $dw -Raw
+          $c = $c -replace '(      cso_set_vertex_elements\(pDevice->cso, state\);\r?\n   \})', "`$1 else {`n      struct cso_velems_state none;`n      memset(&none, 0, sizeof(none));`n      cso_set_vertex_elements(pDevice->cso, &none);`n   }"
+          Set-Content $dw $c
+          Select-String -Path $dw -Pattern 'velems_state none'
+          $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
+          $c = Get-Content $dv -Raw
+          $c = $c.Replace("   pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);", "   pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);`n   pDevice->velems_changed = true;")
+          Set-Content $dv $c
+          Select-String -Path $dv -Pattern 'velems_changed = true'
+          $c = Get-Content $dv -Raw
+          $c = Once $c "screen->context_create(screen, NULL, 0);" 1 "Device.cpp"
+          $c = $c.Replace("screen->context_create(screen, NULL, 0);", "screen->context_create(screen, NULL, (mw_umd_flags() & 1) ? PIPE_CONTEXT_PREFER_THREADED : 0);")
+          $c = $c -replace '(?m)^HRESULT APIENTRY\r?\nCreateDevice\(', "extern `"C`" unsigned mw_umd_flags(void);`nHRESULT APIENTRY`nCreateDevice("
+          $c = Once $c "extern `"C`" unsigned mw_umd_flags(void);" 1 "Device.cpp"
+          Set-Content $dv $c
+          $zc = "mesa\src\gallium\drivers\zink\zink_context.c"
+          $c = (Get-Content $zc -Raw).Replace("`r`n", "`n")
+          $c = Once $c "   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base," 1 "zink_context.c"
+          $c = $c.Replace("   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base,", "   {`n      extern unsigned mw_umd_flags(void);`n      if (!(mw_umd_flags() & 2))`n         screen->driver_workarounds.track_renderpasses = false;`n   }`n   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base,")
+          Set-Content $zc $c
+          $tc = "mesa\src\gallium\auxiliary\util\u_threaded_context.c"
+          $c = (Get-Content $tc -Raw).Replace("`r`n", "`n")
+          $o = "   if (!util_queue_init(&tc->queue, `"gdrv`", TC_MAX_BATCHES - 2, 1, 0, NULL))`n      goto fail;`n"
+          $c = Once $c $o 1 "u_threaded_context.c"
+          $c = $c.Replace($o, $o + "   {`n      extern void mw_thread_priority(void *thread);`n      mw_thread_priority(&tc->queue.threads[0]);`n   }`n")
+          Set-Content $tc $c
+          $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
+          $c = Get-Content $dv -Raw
+          if (-not $c.Contains("   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;")) { throw "Device.cpp: no SetTextFilterSize line" }
+          $c = $c.Replace("   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;", "   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;`n   { extern void mw_hook_device_funcs(D3D10DDI_DEVICEFUNCS *); mw_hook_device_funcs(pDeviceFuncs); }")
+          Set-Content $dv $c
+          Select-String -Path $dv -Pattern 'mw_hook_device_funcs'
+          $x = "mesa\src\gallium\frontends\d3d10umd\DxgiFns.cpp"
+          $c = Get-Content $x -Raw
+          $c = $c.Replace("_Present(DXGI_DDI_ARG_PRESENT *pPresentData)", "_Present_orig(DXGI_DDI_ARG_PRESENT *pPresentData)")
+          $c = $c.Replace("_SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )", "_SetDisplayMode_orig( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )")
+          $c = $c.Replace("_RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResourceIdentities )", "_RotateResourceIdentities_orig( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResourceIdentities )")
+          $c = $c + "`n" + (Get-Content tools\gpu\umd\mesa\mw_pace.inc -Raw) + "`n" + (Get-Content tools\gpu\umd\mesa\mw_present.inc -Raw)
+          Set-Content $x $c
+          Select-String -Path $x -Pattern '_orig\(' 
+          $da = "mesa\src\util\detect_arch.h"
+          $c = Get-Content $da -Raw
+          $o = "#if defined(__x86_64__) /* gcc */ || defined(_M_X64) /* msvc */ || defined(_M_AMD64) /* msvc */ || defined(__x86_64) /* Sun cc */"
+          $c = Once $c $o 1 "detect_arch.h"
+          Set-Content $da $c.Replace($o, "#if !defined(_M_ARM64EC) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64))")
+          $zs = "mesa\src\gallium\drivers\zink\zink_screen.c"
+          $c = Get-Content $zs -Raw
+          $c = Once $c '#define VK_LIBNAME "vulkan-1.dll"' 1 "zink_screen.c"
+          Set-Content $zs $c.Replace('#define VK_LIBNAME "vulkan-1.dll"', "#ifdef _M_ARM64EC`n#define VK_LIBNAME `"pvr_vkx.dll`"`n#else`n#define VK_LIBNAME `"vulkan-1.dll`"`n#endif")
+          Add-Content mesa\src\gallium\targets\wgl\wgl.c "`nunsigned mw_umd_flags(void);`nunsigned mw_umd_flags(void) { return 0; }`nvoid mw_thread_priority(void *thread);`nvoid mw_thread_priority(void *thread) { (void)thread; }`nbool mw_is_dwm(void);`nbool mw_is_dwm(void) { return false; }"
+          $sf = "mesa\src\gallium\frontends\wgl\stw_framebuffer.c"
+          $c = (Get-Content $sf -Raw).Replace("`r`n", "`n")
+          $o = "   return stw_framebuffer_swap_locked(hdc, fb);`n}"
+          $i = $c.IndexOf("`nDrvSwapBuffers(HDC hdc)")
+          $j = if ($i -ge 0) { $c.IndexOf($o, $i) } else { -1 }
+          if ($j -lt 0 -or $j - $i -gt 400) { throw "stw_framebuffer.c: DrvSwapBuffers" }
+          $c = $c.Substring(0, $j) + "   BOOL shown = stw_framebuffer_swap_locked(hdc, fb);`n   if (shown)`n      mw_pace();`n   return shown;`n}" + $c.Substring($j + $o.Length)
+          $a = "`n#include `"stw_ext_interop.h`""
+          if (-not $c.Contains($a)) { $a = "`n#include `"stw_framebuffer.h`"" }
+          $c = Once $c $a 1 "stw_framebuffer.c"
+          Set-Content $sf $c.Replace($a, $a + "`n" + (Get-Content tools\gpu\umd\mesa\mw_pace.inc -Raw))
+          $h = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Recurse -Filter d3d10umddi.h | Select-Object -First 1
+          "d3d10umddi.h: $($h.FullName)"
+          "WDKUM=$($h.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+          "WDKSHARED=$(Join-Path (Split-Path $h.DirectoryName) 'shared')" | Out-File -Append $env:GITHUB_ENV
+      - name: Configure and build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm64
+          set "INCLUDE=%INCLUDE%;%WDKUM%;%WDKSHARED%"
+          set "XC=['/wd4189']"
+          set "XL=[]"
+          if "${{ matrix.arch }}"=="arm64ec" set "XC=['/arm64EC', '/wd4189']"
+          if "${{ matrix.arch }}"=="arm64ec" set "XL=['/machine:arm64ec', 'softintrin.lib']"
+          if "${{ matrix.arch }}"=="arm64ec" set "LIB=%VCToolsInstallDir%lib\arm64ec;%LIB%"
+          dir /b "%VCToolsInstallDir%lib"
+          if "${{ matrix.arch }}"=="arm64ec" (set "AR=['lib', '/machine:arm64ec']") else (set "AR='lib'")
+          (
+            echo [binaries]
+            echo c = 'cl'
+            echo cpp = 'cl'
+            echo ar = %AR%
+            echo windres = 'rc'
+            echo [built-in options]
+            echo c_args = %XC%
+            echo cpp_args = %XC%
+            echo c_link_args = %XL%
+            echo cpp_link_args = %XL%
+            echo [host_machine]
+            echo system = 'windows'
+            echo cpu_family = 'aarch64'
+            echo cpu = 'aarch64'
+            echo endian = 'little'
+          ) > arm64.ini
+          cd mesa
+          meson setup build --cross-file ..\arm64.ini --buildtype=debugoptimized -Db_ndebug=true -Db_vscrt=mt ^
+            -Dplatforms=windows -Dgallium-drivers=softpipe,zink -Dgallium-d3d10umd=true -Dvulkan-drivers= ^
+            -Dllvm=disabled -Dzstd=disabled -Dbuild-tests=false -Dmicrosoft-clc=disabled ^
+            -Dgles1=disabled -Dgles2=disabled -Dopengl=true -Degl=disabled -Dgbm=disabled -Dglx=disabled ^
+            -Dvideo-codecs= -Dgallium-va=disabled -Dgallium-rusticl=false -Dzlib:default_library=static || (type build\meson-logs\meson-log.txt | findstr /i "error d3d10 header" & exit /b 1)
+          rem meson knows only ARM64 here and puts that behind our own option
+          if "${{ matrix.arch }}"=="arm64ec" powershell -NoProfile -Command "$f='build\build.ninja'; $t=[IO.File]::ReadAllText($f); [IO.File]::WriteAllText($f, ($t -replace '(?i)/MACHINE:ARM64(?!EC)', '/MACHINE:ARM64EC'))"
+          ninja -C build || exit /b 1
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Get-ChildItem mesa\build -Recurse -File -Include *.dll, *.pdb | Where-Object { $_.Name -match 'd3d10|zink|gallium|opengl32|glapi' } | Copy-Item -Destination out
+          git -C mesa log -1 --format="%H %s" | Out-File out\mesa-version.txt
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-d3d10umd-${{ matrix.arch }}
+          path: out/

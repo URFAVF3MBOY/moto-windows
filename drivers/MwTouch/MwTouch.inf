@@ -1,0 +1,57 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+CatalogFile = MwTouch.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwTouch.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwTouch_Inst, ACPI\MWTP0001
+
+[MwTouch_Inst.NT]
+CopyFiles = MwTouch_Files
+
+[MwTouch_Files]
+MwTouch.sys
+
+[MwTouch_Inst.NT.HW]
+AddReg = MwTouch_HW_AddReg
+
+[MwTouch_HW_AddReg]
+HKR,,"UpperFilters",0x00010000,"mshidkmdf"
+
+[MwTouch_Inst.NT.Services]
+AddService = MwTouch, 0x00000002, MwTouch_Svc
+
+[MwTouch_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwTouch.sys
+
+[MwTouch_Inst.NT.Wdf]
+KmdfService = MwTouch, MwTouch_wdfsect
+
+[MwTouch_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "ILITEK"
+Desc = "ILITEK ILI7807S Touch Screen"
+Disk = "moto-windows driver disk"

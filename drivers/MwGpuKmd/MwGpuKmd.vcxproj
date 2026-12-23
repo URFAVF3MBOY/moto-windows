@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{7C1D4E25-5A3B-4F6E-9B21-3D8A55C2E901}</ProjectGuid>
+    <TemplateGuid>{8c0e3d8b-df43-455b-815a-4a0e72973bc6}</TemplateGuid>
+    <TargetFrameworkVersion>v4.5</TargetFrameworkVersion>
+    <MinimumVisualStudioVersion>12.0</MinimumVisualStudioVersion>
+    <Configuration>Release</Configuration>
+    <Platform>ARM64</Platform>
+    <RootNamespace>MwGpuKmd</RootNamespace>
+    <ProjectName>MwGpuKmd</ProjectName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <DriverTargetPlatform>Desktop</DriverTargetPlatform>
+    <ApiValidator_Enable>false</ApiValidator_Enable>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <SignMode>TestSign</SignMode>
+    <EnableInfVerif>false</EnableInfVerif>
+    <IncludePath>$(ProjectDir);$(UM_IncludePath);$(IncludePath)</IncludePath>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <PreprocessorDefinitions>MLMC=0;DXGKDDI_INTERFACE_VERSION=0xB004;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/std:c++17 %(AdditionalOptions)</AdditionalOptions>
+      <WppEnabled>true</WppEnabled>
+      <WppRecorderEnabled>true</WppRecorderEnabled>
+      <WppScanConfigurationData>CosLogging.h</WppScanConfigurationData>
+      <WppKernelMode>true</WppKernelMode>
+      <WppPreprocessorDefinitions>ENABLE_WPP_RECORDER=1;WPP_EMIT_FUNC_NAME</WppPreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(DDK_LIB_PATH)libcntpr.lib;$(DDK_LIB_PATH)displib.lib;$(DDK_LIB_PATH)wpprecorder.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="CosKmdAcpi.cpp" />
+    <ClCompile Include="CosKmdAdapter.cpp" />
+    <ClCompile Include="CosKmdContext.cpp" />
+    <ClCompile Include="CosKmdDdi.cpp" />
+    <ClCompile Include="CosKmdDevice.cpp" />
+    <ClCompile Include="CosKmdGlobal.cpp" />
+    <ClCompile Include="CosKmdLogging.cpp" />
+    <ClCompile Include="CosKmdMetaCommand.cpp" />
+    <ClCompile Include="CosKmdPower.cpp" />
+    <ClCompile Include="CosKmdSoftAdapter.cpp" />
+    <ClCompile Include="CosKmdUtil.cpp" />
+    <ClCompile Include="MwLog.cpp" />
+    <ClCompile Include="MwStubs.cpp" />
+    <ClCompile Include="MwDisplay.cpp" />
+    <ClCompile Include="MwGpuMmu.cpp" />
+    <ClCompile Include="MwGpuHw.c">
+      <AdditionalIncludeDirectories>$(KM_IncludePath);..\MwGpu\ddk\shim\km;..\MwGpu\ddk\shim;..\MwGpu\ddk\include;..\MwGpu\ddk\include\public;..\MwGpu\ddk\include\volcanic;..\MwGpu\ddk\hwdefs\volcanic;..\MwGpu\ddk\hwdefs\volcanic\km;..\MwGpu\ddk\services\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/kernel</AdditionalOptions>
+      <WppEnabled>false</WppEnabled>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="MwGpuKmd.inf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

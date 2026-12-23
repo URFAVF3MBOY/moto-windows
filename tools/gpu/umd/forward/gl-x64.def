@@ -1,0 +1,21 @@
+LIBRARY MwGpuGl
+EXPORTS
+  DrvCopyContext=MwGpuGlX.DrvCopyContext
+  DrvCreateContext=MwGpuGlX.DrvCreateContext
+  DrvCreateLayerContext=MwGpuGlX.DrvCreateLayerContext
+  DrvDeleteContext=MwGpuGlX.DrvDeleteContext
+  DrvDescribeLayerPlane=MwGpuGlX.DrvDescribeLayerPlane
+  DrvDescribePixelFormat=MwGpuGlX.DrvDescribePixelFormat
+  DrvGetLayerPaletteEntries=MwGpuGlX.DrvGetLayerPaletteEntries
+  DrvGetProcAddress=MwGpuGlX.DrvGetProcAddress
+  DrvPresentBuffers=MwGpuGlX.DrvPresentBuffers
+  DrvRealizeLayerPalette=MwGpuGlX.DrvRealizeLayerPalette
+  DrvReleaseContext=MwGpuGlX.DrvReleaseContext
+  DrvSetCallbackProcs=MwGpuGlX.DrvSetCallbackProcs
+  DrvSetContext=MwGpuGlX.DrvSetContext
+  DrvSetLayerPaletteEntries=MwGpuGlX.DrvSetLayerPaletteEntries
+  DrvSetPixelFormat=MwGpuGlX.DrvSetPixelFormat
+  DrvShareLists=MwGpuGlX.DrvShareLists
+  DrvSwapBuffers=MwGpuGlX.DrvSwapBuffers
+  DrvSwapLayerBuffers=MwGpuGlX.DrvSwapLayerBuffers
+  DrvValidateVersion=MwGpuGlX.DrvValidateVersion
