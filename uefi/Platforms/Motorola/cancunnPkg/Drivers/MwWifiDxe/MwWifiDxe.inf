@@ -1,0 +1,27 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = MwWifiDxe
+  FILE_GUID                      = 3E7A9C41-5B2D-4F86-9A1E-6855C0A5F103
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = MwWifiEntry
+
+[Sources]
+  MwWifiDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  IoLib
+  TimerLib
+  UefiBootServicesTableLib
+
+[Depex]
+  TRUE

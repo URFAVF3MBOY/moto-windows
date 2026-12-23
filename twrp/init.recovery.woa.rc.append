@@ -1,0 +1,6 @@
+on init
+    chmod 0755 /woa/bin/gdisk
+    chmod 0755 /woa/bin/sgdisk
+    chmod 0755 /woa/bin/parted
+    chmod 0755 /woa/bin/mkfs.fat
+    chmod 0755 /woa/bin/mkfs.ntfs

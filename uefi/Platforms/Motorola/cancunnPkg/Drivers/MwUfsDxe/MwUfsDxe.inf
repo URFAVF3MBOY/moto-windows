@@ -1,0 +1,48 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = MwUfsDxe
+  FILE_GUID                      = 8C1F3B52-2D7E-4A61-B0E9-6855A0F51C02
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = MwUfsEntry
+
+[Sources]
+  MwUfsDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  BaseLib
+  UefiBootManagerLib
+  UefiRuntimeServicesTableLib
+  ArmSmcLib
+  UefiBootServicesTableLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  IoLib
+  TimerLib
+  UefiLib
+  DevicePathLib
+  MemoryAllocationLib
+  DmaLib
+
+[Protocols]
+  gEdkiiUfsHcPlatformProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEdkiiUfsHostControllerProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+  gEfiGlobalVariableGuid
+  gEfiAcpi20TableGuid
+
+[Depex]
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid

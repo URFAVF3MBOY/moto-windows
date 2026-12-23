@@ -1,0 +1,17 @@
+#!/system/bin/sh
+G=/config/usb_gadget/g1
+F=$G/functions/mass_storage.0
+UDC=$(ls /sys/class/udc | grep -v dummy | head -1)
+if [ "$1" = off ]; then
+  echo "" > $G/UDC; rm -f $G/configs/b.1/mass_storage.0; setprop sys.usb.config adb; echo "mass storage off"; exit 0
+fi
+for n in win esp; do [ -b /dev/block/by-name/$n ] || { echo "no /dev/block/by-name/$n"; exit 1; }; umount -f /dev/block/by-name/$n 2>/dev/null; done
+setenforce 0
+echo "" > $G/UDC
+rm -f $G/configs/b.1/f* $G/configs/b.1/mass_storage.0
+mkdir -p $F/lun.1
+echo 0 > $F/lun.0/ro;        echo 1 > $F/lun.0/removable; echo /dev/block/by-name/win > $F/lun.0/file
+echo 0 > $F/lun.1/ro;        echo 1 > $F/lun.1/removable; echo /dev/block/by-name/esp > $F/lun.1/file
+ln -s $F $G/configs/b.1/mass_storage.0
+echo "$UDC" > $G/UDC
+echo "Mass storage on ($UDC): WINMOTO + ESPMOTO should appear on the PC. 'msc off' to stop."

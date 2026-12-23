@@ -1,0 +1,19 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = AcpiTables
+  FILE_GUID                      = 7E374E25-8E01-4FEE-87F2-390C23C606CD
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Binaries]
+  ASL|Common/SSDT.aml
+  ASL|cancunn/APIC.aml
+  ASL|MT6768/DSDT_Minimal.aml
+  ASL|cancunn/FACP.aml
+  ASL|MT6768/GTDT.aml
+  ASL|cancunn/SSDT_Touch.aml
+  ASL|cancunn/SSDT_Ufs.aml
+  ASL|cancunn/SSDT_Battery.aml
+  ASL|cancunn/SSDT_Wifi.aml
+  ASL|cancunn/SSDT_Sd.aml
+  ASL|cancunn/SSDT_Gpu.aml

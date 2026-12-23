@@ -1,0 +1,21 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = RamManagerLib
+  FILE_GUID                      = 0E1D7F43-8B0B-4C5E-9F7A-68551E0C0A02
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = RamManagerLib|DXE_DRIVER
+
+[Sources]
+  RamManager.c
+
+[LibraryClasses]
+  MemoryAllocationLib
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdSystemMemoryBase

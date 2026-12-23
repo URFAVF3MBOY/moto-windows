@@ -1,0 +1,50 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %Mfg%
+CatalogFile = MwBattery.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwBattery.sys = 1
+
+[Manufacturer]
+%Mfg% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwBattery_Inst, ACPI\MWBT0001
+
+[MwBattery_Inst.NT]
+CopyFiles = MwBattery_Files
+
+[MwBattery_Files]
+MwBattery.sys
+
+[MwBattery_Inst.NT.Services]
+AddService = MwBattery, 0x00000002, MwBattery_Svc
+
+[MwBattery_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwBattery.sys
+
+[MwBattery_Inst.NT.Wdf]
+KmdfService = MwBattery, MwBattery_wdfsect
+
+[MwBattery_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Desc = "MediaTek MT6375 Battery"
+Disk = "moto-windows driver disk"

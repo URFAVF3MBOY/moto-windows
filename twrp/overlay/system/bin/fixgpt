@@ -1,0 +1,2 @@
+#!/system/bin/sh
+for d in /dev/block/sd?; do echo "== $d"; LD_LIBRARY_PATH=/woa/lib /woa/bin/gdisk -l $d 2>/dev/null | sed -n '1,12p'; done

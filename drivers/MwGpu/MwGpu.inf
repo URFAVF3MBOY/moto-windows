@@ -1,0 +1,50 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = MwGpu.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+MwGpu.sys = 1
+
+[Manufacturer]
+%Mfg% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = MwGpu_Inst, ACPI\MWGP0001
+
+[MwGpu_Inst.NT]
+CopyFiles = MwGpu_Files
+
+[MwGpu_Files]
+MwGpu.sys
+
+[MwGpu_Inst.NT.Services]
+AddService = MwGpu, 0x00000002, MwGpu_Svc
+
+[MwGpu_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MwGpu.sys
+
+[MwGpu_Inst.NT.Wdf]
+KmdfService = MwGpu, MwGpu_wdfsect
+
+[MwGpu_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Desc = "Imagination PowerVR BXM-8-256 GPU"
+Disk = "moto-windows driver disk"

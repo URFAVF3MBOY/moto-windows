@@ -1,0 +1,142 @@
+name: Build cancunn UEFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "UEFI build target (DEBUG prints the log on screen, which helps bring-up)"
+        type: choice
+        default: DEBUG
+        options: [DEBUG, RELEASE]
+      silicium_ref:
+        description: "Mu-Silicium commit/branch"
+        required: true
+        default: "f00902f"
+  push:
+    branches: [main]
+    paths: ["uefi/**", "tools/dualboot/**", "tools/acpi/**", ".github/workflows/build-uefi.yml"]
+
+env:
+  CI_BUILD: "true"
+  TARGET: ${{ inputs.target || 'DEBUG' }}
+  SILICIUM_REF: ${{ inputs.silicium_ref || 'f00902f' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore Silicium cache
+        id: silicium-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: silicium
+          key: silicium-${{ env.SILICIUM_REF }}-${{ env.TARGET }}-${{ github.run_id }}
+          restore-keys: |
+            silicium-${{ env.SILICIUM_REF }}-${{ env.TARGET }}-
+
+      - name: Fetch Mu-Silicium
+        if: steps.silicium-cache.outputs.cache-matched-key == ''
+        run: |
+          git clone https://github.com/Project-Silicium/Mu-Silicium.git silicium
+          cd silicium
+          git checkout "$SILICIUM_REF"
+          git submodule update --init --recursive --depth=1 --jobs 8
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: silicium/pip-requirements.txt
+
+      - name: Install toolchain (cached apt)
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: mono-devel build-essential lld uuid-dev nasm gcc-aarch64-linux-gnu gettext clang llvm acpica-tools
+          version: 1
+
+      - name: Python requirements
+        run: pip install -r silicium/pip-requirements.txt
+
+      - name: Overlay cancunn / MT6855 port
+        run: |
+          cp -rv uefi/Platforms/.        silicium/Platforms/
+          cp -rv uefi/Silicon/.          silicium/Silicon/
+          cp -rv uefi/Resources/Configs/. silicium/Resources/Configs/
+          cp -rv uefi/Silicium-ACPI/.     silicium/Silicium-ACPI/
+
+      - name: Patch Silicium (warm reset on boot failure)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          p = "silicium/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c"
+          s = open(p).read()
+          i = s.find("PlatformBootManagerUnableToBoot")
+          if i < 0: sys.exit("PlatformBootManagerUnableToBoot not found - upstream changed")
+          j = s.find("\n}\n", i)
+          body = s[i:j]
+          if "EfiResetWarm" in body:
+              print("already patched"); sys.exit(0)
+          if body.count("EfiResetShutdown") != 1: sys.exit("expected one EfiResetShutdown in UnableToBoot")
+          s = s[:i] + body.replace("EfiResetShutdown", "EfiResetWarm") + s[j:]
+          open(p, "w").write(s)
+          print("patched UnableToBoot -> EfiResetWarm")
+          PY
+
+      - name: Compile cancunn SSDTs
+        run: |
+          command -v iasl >/dev/null || sudo apt-get install -y --no-install-recommends acpica-tools
+          cd silicium/Silicium-ACPI/Platforms/Motorola/cancunn
+          iasl -p SSDT_Touch.aml Touch.asl
+          iasl -p SSDT_Ufs.aml Ufs.asl
+          iasl -p SSDT_Battery.aml Battery.asl
+          iasl -p SSDT_Wifi.aml Wifi.asl
+          iasl -p SSDT_Sd.aml Sd.asl
+          iasl -p SSDT_Gpu.aml Gpu.asl
+          python3 "$GITHUB_WORKSPACE/tools/acpi/make_madt.py" ../../../Silicon/MediaTek/MT6768/APIC.UniCore.aml \
+            ../../../Silicon/MediaTek/MT6768/FACP.aml APIC.aml FACP.aml
+          ls -la *.aml
+
+      - name: Build UEFI
+        working-directory: silicium
+        run: |
+          export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+          python3 build_uefi.py -d cancunn -r "$TARGET"
+          ls -la Mu-cancunn*
+
+      - name: Build boot selector
+        working-directory: tools/dualboot
+        run: |
+          clang --target=aarch64-linux-gnu -c selector.S -o selector.o
+          OBJCOPY=$(command -v llvm-objcopy || ls /usr/lib/llvm-*/bin/llvm-objcopy | sort -V | tail -1)
+          echo "objcopy: $OBJCOPY"
+          "$OBJCOPY" -O binary selector.o selector.bin
+          python3 - <<'PY'
+          import struct
+          hdr = bytearray(0x10000)
+          struct.pack_into("<II", hdr, 0, 0x91005a4d, 0x14000400)
+          hdr[56:60] = b"ARM\x64"
+          open("/tmp/fake.Image", "wb").write(hdr)
+          PY
+          python3 make_payload.py --image /tmp/fake.Image --fd ../../silicium/Mu-cancunn.bin --selector selector.bin -o /tmp/p.bin
+
+      - name: Save Silicium cache
+        if: always() && steps.silicium-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: silicium
+          key: silicium-${{ env.SILICIUM_REF }}-${{ env.TARGET }}-${{ github.run_id }}
+
+      - name: Collect
+        run: |
+          mkdir out
+          cp silicium/Mu-cancunn.bin out/
+          cp tools/dualboot/selector.bin tools/dualboot/make_payload.py out/
+          sha256sum out/* | tee out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cancunn-uefi-${{ env.TARGET }}
+          path: out/

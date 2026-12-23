@@ -1,0 +1,444 @@
+#include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "srvemu.h"
+#include "..\..\..\drivers\MwGpuKmd\MwUapi.h"
+
+typedef NTSTATUS (APIENTRY *PFN_KMT)(void *);
+static HMODULE g_w32u, g_gdi;
+static PFN_KMT kmt(const char *name)
+{
+    char n[96];
+    FARPROC f = NULL;
+    if (!g_w32u) g_w32u = LoadLibraryW(L"win32u.dll");
+    if (!g_gdi) g_gdi = LoadLibraryW(L"gdi32.dll");
+    if (g_w32u) { _snprintf_s(n, sizeof(n), _TRUNCATE, "NtGdiDdDDI%s", name); f = GetProcAddress(g_w32u, n); }
+    if (!f && g_gdi) { _snprintf_s(n, sizeof(n), _TRUNCATE, "D3DKMT%s", name); f = GetProcAddress(g_gdi, n); }
+    if (!f) fprintf(stderr, "srvemu(kmt): no entry point %s\n", name);
+    return (PFN_KMT)f;
+}
+#define KMT(name, arg) (kmt(#name) ? kmt(#name)(arg) : (NTSTATUS)0xC0000139)
+
+static D3DKMT_HANDLE g_adapter, g_device;
+static D3DKMT_CREATEPAGINGQUEUE g_pq;
+static D3DKMT_HANDLE g_fences[2];
+static volatile UINT64 *g_fencecpus[2];
+static UINT64 g_fencevals[2];
+static int g_ready;
+
+static int setup(void)
+{
+    if (g_ready) return g_ready > 0;
+    g_ready = -1;
+    D3DKMT_ADAPTERINFO info[16];
+    D3DKMT_ENUMADAPTERS2 e = { 16, info };
+    if (KMT(EnumAdapters2, &e) < 0) return 0;
+    for (UINT i = 0; i < e.NumAdapters && !g_adapter; i++) {
+        D3DKMT_ADAPTERREGISTRYINFO reg = { 0 };
+        D3DKMT_QUERYADAPTERINFO q = { info[i].hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &reg, sizeof(reg) };
+        KMT(QueryAdapterInfo, &q);
+        D3DKMT_UMDFILENAMEINFO umd = { KMTUMDVERSION_DX11 };
+        D3DKMT_QUERYADAPTERINFO qu = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
+        KMT(QueryAdapterInfo, &qu);
+        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"MwGpu")) g_adapter = info[i].hAdapter;
+    }
+    if (!g_adapter) { fprintf(stderr, "srvemu(kmt): no PowerVR adapter\n"); return 0; }
+    D3DKMT_CREATEDEVICE dev = { 0 };
+    dev.hAdapter = g_adapter;
+    if (KMT(CreateDevice, &dev) < 0) { fprintf(stderr, "srvemu(kmt): CreateDevice failed\n"); return 0; }
+    g_device = dev.hDevice;
+    g_pq.hDevice = g_device;
+    g_pq.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+    if (KMT(CreatePagingQueue, &g_pq) < 0) { fprintf(stderr, "srvemu(kmt): CreatePagingQueue failed\n"); return 0; }
+    for (int i = 0; i < 2; i++) {
+        D3DKMT_CREATESYNCHRONIZATIONOBJECT2 c = { 0 };
+        c.hDevice = g_device;
+        c.Info.Type = D3DDDI_MONITORED_FENCE;
+        NTSTATUS s = kmt("CreateSynchronizationObject") ? kmt("CreateSynchronizationObject")(&c) : (NTSTATUS)0xC0000139;
+        if (s < 0) s = kmt("CreateSynchronizationObject2") ? kmt("CreateSynchronizationObject2")(&c) : s;
+        if (s < 0) { fprintf(stderr, "srvemu(kmt): monitored fence: %08lx\n", (unsigned long)s); return 0; }
+        g_fences[i] = c.hSyncObject;
+        g_fencecpus[i] = (volatile UINT64 *)c.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+    }
+    g_ready = 1;
+    fprintf(stderr, "srvemu(kmt): MwGpuKmd device ready\n");
+    return 1;
+}
+
+static int wait_object(D3DKMT_HANDLE h, volatile UINT64 *cur, UINT64 v, DWORD ms)
+{
+    LARGE_INTEGER f, t0, t;
+    if (*cur >= v) return 1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    do {
+        for (int k = 0; k < 32; k++) YieldProcessor();
+        if (*cur >= v) return 1;
+        QueryPerformanceCounter(&t);
+    } while ((t.QuadPart - t0.QuadPart) * 10000 < f.QuadPart);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (ev) {
+        D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = { 0 };
+        w.hDevice = g_device;
+        w.ObjectCount = 1;
+        w.ObjectHandleArray = &h;
+        w.FenceValueArray = &v;
+        w.hAsyncEvent = ev;
+        NTSTATUS s = KMT(WaitForSynchronizationObjectFromCpu, &w);
+        static int told;
+        if (s < 0 && !told++) fprintf(stderr, "srvemu(kmt): fence event: %08lx, polling instead\n", (unsigned long)s);
+    }
+    int r;
+    while (!(r = *cur >= v)) {
+        QueryPerformanceCounter(&t);
+        if ((UINT64)(t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart >= ms) break;
+        if (ev) WaitForSingleObject(ev, 15); else Sleep(1);
+    }
+    if (ev) CloseHandle(ev);
+    return r;
+}
+static int wait_fence(int i, UINT64 v, DWORD ms) { return wait_object(g_fences[i], g_fencecpus[i], v, ms); }
+
+static int wait_paging(UINT64 v)
+{
+    volatile UINT64 *cur = (volatile UINT64 *)g_pq.FenceValueCPUVirtualAddress;
+    if (wait_object(g_pq.hSyncObject, cur, v, 5000)) return 1;
+    fprintf(stderr, "srvemu(kmt): paging fence %llu never reached %llu\n", (unsigned long long)*cur, (unsigned long long)v);
+    return 0;
+}
+
+typedef struct {
+    D3DKMT_HANDLE h; uint64_t size; void *cpu; uint64_t pa;
+    D3DKMT_HANDLE pq; volatile UINT64 *pqfence;
+} kalloc;
+#define K_TRACK 512
+static kalloc *g_track[K_TRACK];
+static int escape(void *data, unsigned size);
+static uint64_t k_pa(const void *va)
+{
+    MW_ESC_VAINFO e = { 0 };
+    e.Hdr.Magic = MW_ESCAPE_MAGIC; e.Hdr.Op = MW_ESC_VA_INFO; e.Va = (unsigned long long)(uintptr_t)va;
+    return escape(&e, sizeof(e)) ? ~0ull : e.Pa;
+}
+static int k_pacheck(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SRVEMU_PACHECK") != NULL;
+    return on;
+}
+static void k_check(const char *why)
+{
+    static int logged;
+    if (!k_pacheck()) return;
+    for (int i = 0; i < K_TRACK; i++) {
+        kalloc *k = g_track[i];
+        if (!k) continue;
+        uint64_t pa = k_pa(k->cpu);
+        if (pa != k->pa && logged++ < 40)
+            fprintf(stderr, "srvemu(kmt): %s: allocation %x (%llu bytes) at %p: physical %llx -> %llx\n", why, k->h,
+                    (unsigned long long)k->size, k->cpu, (unsigned long long)k->pa, (unsigned long long)pa);
+        k->pa = pa;
+    }
+}
+
+static void *k_alloc(uint64_t size, void **bh)
+{
+    if (!setup()) return NULL;
+    MW_TEST_ALLOCATION priv = { MW_TEST_ALLOCATION_MAGIC, (unsigned)size };
+    D3DDDI_ALLOCATIONINFO2 ai = { 0 };
+    D3DKMT_CREATEALLOCATION ca = { 0 };
+    ai.pPrivateDriverData = &priv;
+    ai.PrivateDriverDataSize = sizeof(priv);
+    ca.hDevice = g_device;
+    ca.NumAllocations = 1;
+    ca.pAllocationInfo2 = &ai;
+    NTSTATUS s = KMT(CreateAllocation, &ca);
+    if (s < 0) { fprintf(stderr, "srvemu(kmt): CreateAllocation %llu: %08lx\n", (unsigned long long)size, (unsigned long)s); return NULL; }
+    D3DKMT_LOCK2 lk = { 0 };
+    lk.hDevice = g_device;
+    lk.hAllocation = ai.hAllocation;
+    if ((s = KMT(Lock2, &lk)) < 0) { fprintf(stderr, "srvemu(kmt): Lock2: %08lx\n", (unsigned long)s); return NULL; }
+    UINT prio = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+    D3DDDI_MAKERESIDENT res = { 0 };
+    res.hPagingQueue = g_pq.hPagingQueue;
+    res.NumAllocations = 1;
+    res.AllocationList = &ai.hAllocation;
+    res.PriorityList = &prio;
+    if ((s = KMT(MakeResident, &res)) < 0) { fprintf(stderr, "srvemu(kmt): MakeResident: %08lx\n", (unsigned long)s); return NULL; }
+    if (res.PagingFenceValue) wait_paging(res.PagingFenceValue);
+    kalloc *k = calloc(1, sizeof(*k));
+    k->h = ai.hAllocation; k->size = size; k->cpu = lk.pData;
+    memset(k->cpu, 0, (size_t)size);
+    k->pa = k_pa(k->cpu);
+    { static int n; if (n++ < 6) fprintf(stderr, "srvemu(kmt): allocation %x (%llu bytes) at %p: physical %llx\n", k->h,
+                                         (unsigned long long)size, k->cpu, (unsigned long long)k->pa); }
+    for (int i = 0; i < K_TRACK; i++) if (!g_track[i]) { g_track[i] = k; break; }
+    *bh = k;
+    return k->cpu;
+}
+
+static void *k_foreign(uint32_t allocation, uint32_t paging_queue, volatile uint64_t *paging_fence, void *cpu, uint64_t size)
+{
+    kalloc *k = calloc(1, sizeof(*k));
+    if (!k) return NULL;
+    k->h = allocation; k->size = size; k->cpu = cpu; k->pq = paging_queue; k->pqfence = (volatile UINT64 *)paging_fence;
+    return k;
+}
+
+static void k_free(void *bh)
+{
+    kalloc *k = bh;
+    if (k->pq) { free(k); return; }
+    for (int i = 0; i < K_TRACK; i++) if (g_track[i] == k) g_track[i] = NULL;
+    D3DKMT_UNLOCK2 ul = { 0 };
+    ul.hDevice = g_device; ul.hAllocation = k->h;
+    KMT(Unlock2, &ul);
+    D3DKMT_DESTROYALLOCATION2 da = { 0 };
+    da.hDevice = g_device; da.phAllocationList = &k->h; da.AllocationCount = 1;
+    NTSTATUS s = KMT(DestroyAllocation2, &da);
+    if (s < 0) fprintf(stderr, "srvemu(kmt): DestroyAllocation2: %08lx\n", (unsigned long)s);
+    free(k);
+}
+
+static int k_heap(uint64_t base, uint64_t len)
+{
+    if (!setup()) return 1;
+    D3DDDI_RESERVEGPUVIRTUALADDRESS rv = { 0 };
+    rv.hPagingQueue = g_pq.hPagingQueue;
+    rv.BaseAddress = base & ~0xffffull;
+    rv.Size = ((base + len + 0xffff) & ~0xffffull) - rv.BaseAddress;
+    rv.ReservationType = D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
+    NTSTATUS s = KMT(ReserveGpuVirtualAddress, &rv);
+    if (s < 0) { rv.hPagingQueue = g_adapter; s = KMT(ReserveGpuVirtualAddress, &rv); }
+    if (s < 0) fprintf(stderr, "srvemu(kmt): reserve heap %010llx+%llx: %08lx (left to the mappings)\n",
+                       (unsigned long long)base, (unsigned long long)len, (unsigned long)s);
+    return 0;
+}
+
+static int k_map(void *bh, uint64_t va, uint64_t off, uint64_t len)
+{
+    kalloc *k = bh;
+    D3DDDI_MAPGPUVIRTUALADDRESS map = { 0 };
+    map.hPagingQueue = k->pq ? k->pq : g_pq.hPagingQueue;
+    map.BaseAddress = va;
+    map.hAllocation = k->h;
+    map.OffsetInPages = off / 4096;
+    map.SizeInPages = (len + 4095) / 4096;
+    map.Protection.Write = 1;
+    NTSTATUS s = KMT(MapGpuVirtualAddress, &map);
+    if (s < 0 || map.VirtualAddress != va) {
+        fprintf(stderr, "srvemu(kmt): map %010llx (+%llx, %llx bytes): %08lx, got %llx\n", (unsigned long long)va,
+                (unsigned long long)off, (unsigned long long)len, (unsigned long)s, (unsigned long long)map.VirtualAddress);
+        return 1;
+    }
+    if (map.PagingFenceValue) {
+        if (k->pq) { for (int ms = 0; ms < 2000 && k->pqfence && *k->pqfence < map.PagingFenceValue; ms++) Sleep(1); }
+        else wait_paging(map.PagingFenceValue);
+    }
+    return 0;
+}
+
+static void *k_ctx(int type, const void *st, uint32_t stsize)
+{
+    if (!setup()) return NULL;
+    static MW_CONTEXT_DESC desc;
+    if (stsize > MW_CTX_MAX_STATIC) { fprintf(stderr, "srvemu(kmt): static state %u bytes too big\n", stsize); return NULL; }
+    memset(&desc, 0, sizeof(desc));
+    desc.Magic = MW_CONTEXT_MAGIC;
+    desc.Type = type == SRVEMU_CTX_COMPUTE ? MW_CTX_COMPUTE : type == SRVEMU_CTX_TRANSFER ? MW_CTX_TRANSFER : MW_CTX_RENDER;
+    desc.StaticSize = stsize;
+    if (st && stsize) memcpy(desc.Static, st, stsize);
+    D3DKMT_CREATECONTEXTVIRTUAL ctx = { 0 };
+    ctx.hDevice = g_device;
+    ctx.NodeOrdinal = desc.Type == MW_CTX_TRANSFER ? 1 : 0;
+    ctx.EngineAffinity = 1;
+    ctx.ClientHint = D3DKMT_CLIENTHINT_DX11;
+    ctx.pPrivateDriverData = &desc;
+    ctx.PrivateDriverDataSize = sizeof(desc);
+    NTSTATUS s = KMT(CreateContextVirtual, &ctx);
+    if (s < 0 && ctx.NodeOrdinal) { ctx.NodeOrdinal = 0; s = KMT(CreateContextVirtual, &ctx); }
+    if (s < 0) { fprintf(stderr, "srvemu(kmt): CreateContextVirtual type %d: %08lx\n", type, (unsigned long)s); return NULL; }
+    fprintf(stderr, "srvemu(kmt): context type %d (static state %u bytes)\n", type, stsize);
+    return (void *)(uintptr_t)ctx.hContext;
+}
+
+static SRWLOCK g_kicklock = SRWLOCK_INIT;
+static int k_kick_locked(void *ctx, int type, const void *cmd, uint32_t size);
+static void k_check_fences(const char *why)
+{
+    static uint64_t was[2]; static int logged;
+    if (!k_pacheck()) return;
+    for (int i = 0; i < 2; i++) {
+        if (!g_fencecpus[i]) continue;
+        uint64_t pa = k_pa((const void *)g_fencecpus[i]);
+        if (pa != was[i] && logged++ < 10)
+            fprintf(stderr, "srvemu(kmt): %s: fence %d CPU %p: physical %llx -> %llx\n", why, i, (void *)g_fencecpus[i],
+                    (unsigned long long)was[i], (unsigned long long)pa);
+        was[i] = pa;
+    }
+}
+static int k_kick(void *ctx, int type, const void *cmd, uint32_t size)
+{
+    k_check("before kick"); k_check_fences("before kick");
+    AcquireSRWLockExclusive(&g_kicklock);
+    int r = k_kick_locked(ctx, type, cmd, size);
+    ReleaseSRWLockExclusive(&g_kicklock);
+    return r;
+}
+
+static int k_submit(void *ctx, int fence, const void *cmd, uint32_t size, UINT64 *v);
+static int k_kick_async(void *ctx, int type, const void *cmd, uint32_t size, uint64_t *ticket)
+{
+    (void)type;
+    k_check("before async kick"); k_check_fences("before async kick");
+    AcquireSRWLockExclusive(&g_kicklock);
+    UINT64 v = 0;
+    int r = k_submit(ctx, 1, cmd, size, &v);
+    ReleaseSRWLockExclusive(&g_kicklock);
+    *ticket = v;
+    return r;
+}
+static int k_wait(uint64_t ticket, uint32_t ms) { return wait_fence(1, ticket, ms); }
+static int k_done(uint64_t ticket) { return *g_fencecpus[1] >= ticket; }
+
+static int k_kick_locked(void *ctx, int type, const void *cmd, uint32_t size)
+{
+    (void)type;
+    UINT64 v;
+    int fi = type == SRVEMU_CTX_TRANSFER;
+    if (k_submit(ctx, fi, cmd, size, &v)) return 1;
+    ULONGLONG t0 = GetTickCount64();
+    wait_fence(fi, v, 10000);
+    int ms = (int)(GetTickCount64() - t0);
+    UINT64 f = *g_fencecpus[fi];
+    if (f == ~0ull) {
+        fprintf(stderr, "srvemu(kmt): GPU reset while waiting for kick %llu (%d ms, %u command bytes): device lost\n",
+                (unsigned long long)v, ms, size);
+        return 1;
+    }
+    if (ms > 50 || f < v)
+        fprintf(stderr, "srvemu(kmt): kick %llu %s after %d ms (fence %llu)\n", (unsigned long long)v,
+                f >= v ? "done" : "NOT DONE", ms, (unsigned long long)f);
+    return f >= v ? 0 : 1;
+}
+
+static int k_submit(void *ctx, int fence, const void *cmd, uint32_t size, UINT64 *pv)
+{
+    static MW_SUBMIT job;
+    D3DKMT_HANDLE hctx = (D3DKMT_HANDLE)(uintptr_t)ctx;
+    if (size > MW_JOB_MAX_CMD) { fprintf(stderr, "srvemu(kmt): command %u bytes too big\n", size); return 1; }
+    memset(&job, 0, sizeof(job));
+    job.Magic = MW_JOB_MAGIC;
+    job.CmdSize = size;
+    memcpy(job.Cmd, cmd, size);
+    D3DKMT_SUBMITCOMMAND sub = { 0 };
+    sub.Commands = 0x8000000000ull;
+    sub.CommandLength = 64;
+    sub.BroadcastContextCount = 1;
+    sub.BroadcastContext[0] = hctx;
+    sub.pPrivateDriverData = &job;
+    sub.PrivateDriverDataSize = sizeof(job);
+    NTSTATUS s = KMT(SubmitCommand, &sub);
+    if (s < 0) { fprintf(stderr, "srvemu(kmt): SubmitCommand: %08lx\n", (unsigned long)s); return 1; }
+    UINT64 v = ++g_fencevals[fence];
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = { 0 };
+    sig.ObjectCount = 1;
+    sig.ObjectHandleArray = &g_fences[fence];
+    sig.BroadcastContextCount = 1;
+    sig.BroadcastContextArray = &hctx;
+    sig.MonitoredFenceValueArray = &v;
+    if ((s = KMT(SignalSynchronizationObjectFromGpu2, &sig)) < 0) { fprintf(stderr, "srvemu(kmt): signal: %08lx\n", (unsigned long)s); return 1; }
+    *pv = v;
+    return 0;
+}
+
+static void k_ctx_destroy(void *ctx)
+{
+    D3DKMT_DESTROYCONTEXT d = { 0 };
+    d.hContext = (D3DKMT_HANDLE)(uintptr_t)ctx;
+    if (d.hContext) KMT(DestroyContext, &d);
+}
+
+static INIT_ONCE g_lockonce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_lockcs;
+static BOOL CALLBACK lock_init(PINIT_ONCE o, void *p, void **c) { (void)o; (void)p; (void)c; InitializeCriticalSection(&g_lockcs); return TRUE; }
+static int escape(void *data, unsigned size)
+{
+    D3DKMT_ESCAPE e = { 0 };
+    e.hAdapter = g_adapter;
+    e.hDevice = g_device;
+    e.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    e.pPrivateDriverData = data;
+    e.PrivateDriverDataSize = size;
+    NTSTATUS s = KMT(Escape, &e);
+    MW_ESCAPE_HDR *h = data;
+    if (s < 0 || h->Status < 0) { fprintf(stderr, "srvemu(kmt): escape %u: %08lx / %08lx\n", h->Op, (unsigned long)s, (unsigned long)h->Status); return 1; }
+    return 0;
+}
+
+static int k_freelist(uint64_t va, void *cpu, uint64_t bufsize, uint32_t max, uint32_t init, uint32_t grow, uint32_t thr, uint32_t *fw)
+{
+    MW_ESC_FREELIST f = { 0 };
+    f.Hdr.Magic = MW_ESCAPE_MAGIC;
+    f.Hdr.Op = MW_ESC_CREATE_FREELIST;
+    f.StateVa = va; f.StateCpu = (unsigned long long)(uintptr_t)cpu; f.BufSize = bufsize;
+    f.MaxPages = max; f.InitPages = init; f.GrowPages = grow; f.GrowThreshold = thr;
+    if (escape(&f, sizeof(f))) return 1;
+    *fw = f.FwAddr;
+    return 0;
+}
+
+static int k_hwrt(const srvemu_hwrt *h, uint32_t fw[2])
+{
+    MW_ESC_HWRT e = { 0 };
+    e.Hdr.Magic = MW_ESCAPE_MAGIC;
+    e.Hdr.Op = MW_ESC_CREATE_HWRT;
+    e.TailPtrsVa = h->tail_ptrs_va; e.VHeapTableVa = h->vheap_table_va; e.PPPMultiSampleCtl = h->ppp_ms_ctl;
+    e.MListsVa = h->mlists_va; e.PMStatesVa = h->pm_states_va; e.PMSecureStatesVa = h->pm_secure_va;
+    e.PMStatesCpu = (unsigned long long)(uintptr_t)h->pm_states_cpu;
+    e.LocalFwAddr = h->local_fw; e.LocalMaxPages = h->local_max; e.GlobalFwAddr = h->global_fw; e.GlobalMaxPages = h->global_max;
+    e.ISPMergeLowerX = h->u[0]; e.ISPMergeLowerY = h->u[1]; e.ISPMergeScaleX = h->u[2]; e.ISPMergeScaleY = h->u[3];
+    e.ISPMergeUpperX = h->u[4]; e.ISPMergeUpperY = h->u[5]; e.PPPScreen = h->u[6]; e.RgnStride = h->u[7];
+    e.TEAA = h->u[8]; e.TEMTILE1 = h->u[9]; e.TEMTILE2 = h->u[10]; e.TEScreen = h->u[11];
+    e.TPCSize = h->u[12]; e.TPCStride = h->u[13]; e.MaxRTs = h->max_rts;
+    if (escape(&e, sizeof(e))) return 1;
+    fw[0] = e.FwAddr[0]; fw[1] = e.FwAddr[1];
+    return 0;
+}
+
+static void k_destroy(int what, uint32_t fwaddr)
+{
+    MW_ESC_DESTROY e = { 0 };
+    e.Hdr.Magic = MW_ESCAPE_MAGIC;
+    e.Hdr.Op = what == SRVEMU_DESTROY_HWRT ? MW_ESC_DESTROY_HWRT : MW_ESC_DESTROY_FREELIST;
+    e.FwAddr = fwaddr;
+    D3DKMT_ESCAPE x = { 0 };
+    x.hAdapter = g_adapter;
+    x.hDevice = g_device;
+    x.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    x.pPrivateDriverData = &e;
+    x.PrivateDriverDataSize = sizeof(e);
+    NTSTATUS s = KMT(Escape, &x);
+    if (s < 0 || (e.Hdr.Status < 0 && (unsigned long)e.Hdr.Status != 0xC0000225ul))
+        fprintf(stderr, "srvemu(kmt): destroy %d %08x: %08lx / %08lx\n", what, fwaddr, (unsigned long)s, (unsigned long)e.Hdr.Status);
+}
+
+static int k_cache_op(void *cpu, uint64_t size, uint32_t op)
+{
+    MW_ESC_CACHE e = { 0 };
+    if (op == 0 || size == 0) return 0;
+    e.Hdr.Magic = MW_ESCAPE_MAGIC;
+    e.Hdr.Op = MW_ESC_CACHE_OP;
+    e.Va = (unsigned long long)(uintptr_t)cpu; e.Size = size; e.Op = op;
+    return escape(&e, sizeof(e));
+}
+
+static void k_lock(void) { InitOnceExecuteOnce(&g_lockonce, lock_init, NULL, NULL); EnterCriticalSection(&g_lockcs); }
+static void k_unlock(void) { LeaveCriticalSection(&g_lockcs); }
+
+const srvemu_backend srvemu_kmt = { k_alloc, NULL, NULL, NULL, k_map, NULL, k_ctx, k_ctx_destroy, k_kick, NULL, k_heap,
+                                     k_freelist, k_hwrt, k_lock, k_unlock, k_kick_async, k_done, k_destroy, k_free, k_cache_op,
+                                     k_foreign, k_wait };

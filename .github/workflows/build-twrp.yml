@@ -1,0 +1,79 @@
+name: Build TWRP (cancunn + WoA tools)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_tree:
+        description: "Device tree repo"
+        default: "https://github.com/pur03/android_device_motorola_cancunn"
+      device_branch:
+        description: "Device tree branch"
+        default: "main"
+      manifest_branch:
+        description: "TWRP minimal manifest branch"
+        default: "twrp-12.1"
+      target:
+        description: "make target"
+        default: "vendorbootimage"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Free / and prepare /mnt
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile
+          sudo mkdir -p /mnt/twrp && sudo chown "$USER" /mnt/twrp
+          df -h / /mnt; free -h; nproc
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            libc6-dev-i386 libncurses5 lib32ncurses5-dev x11proto-core-dev libx11-dev lib32z1-dev \
+            libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig python3 python-is-python3 rsync ccache
+          mkdir -p ~/bin && curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo && chmod +x ~/bin/repo
+          git config --global user.name ci && git config --global user.email ci@localhost
+
+      - name: Sync TWRP minimal manifest
+        run: |
+          cd /mnt/twrp
+          ~/bin/repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b ${{ inputs.manifest_branch }}
+          ~/bin/repo sync -c -j$(nproc) --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+          df -h /
+
+      - name: Device tree + WoA overlay
+        run: |
+          cd /mnt/twrp
+          git clone --depth=1 -b ${{ inputs.device_branch }} ${{ inputs.device_tree }} device/motorola/cancunn
+          cp -rv $GITHUB_WORKSPACE/repo/twrp/overlay/. device/motorola/cancunn/recovery/root/
+          cat $GITHUB_WORKSPACE/repo/twrp/init.recovery.woa.rc.append >> device/motorola/cancunn/recovery/root/init.recovery.mt6855.rc
+          git -C device/motorola/cancunn log -1 --format='device tree @ %h %s'
+
+      - name: Build
+        run: |
+          cd /mnt/twrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          source build/envsetup.sh
+          lunch twrp_cancunn-eng
+          mka ${{ inputs.target }} -j4
+          ls -la out/target/product/cancunn/*.img
+
+      - name: Collect
+        run: |
+          mkdir out && cp /mnt/twrp/out/target/product/cancunn/vendor_boot.img out/twrp-cancunn-woa-vendor_boot.img
+          sha256sum out/* | tee out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twrp-cancunn-woa
+          path: out/

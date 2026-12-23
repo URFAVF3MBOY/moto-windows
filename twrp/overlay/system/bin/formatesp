@@ -1,0 +1,5 @@
+#!/system/bin/sh
+P=/dev/block/by-name/esp
+[ -b $P ] || { echo "no $P - create the partition first"; exit 1; }
+umount -f $P 2>/dev/null
+LD_LIBRARY_PATH=/woa/lib:/system/lib64 /woa/bin/mkfs.fat -F32 -s1 -n ESPMOTO $P && echo "done!"

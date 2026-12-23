@@ -1,0 +1,32 @@
+name: Build MwGpuKmd (WDDM, ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["drivers/MwGpuKmd/**", "drivers/MwGpu/GpuFw.c", "drivers/MwGpu/GpuMem.c", "drivers/MwGpu/GpuJob.c", "drivers/MwGpu/GpuReplay.c", "drivers/MwGpu/GpuRender.c", "drivers/MwGpu/ddk/**", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwGpuDxe/GpuCore.c", ".github/workflows/build-gpukmd.yml", "tools/gpu/kmttest/**"]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build MwGpuKmd (test-signed)
+        run: msbuild drivers\MwGpuKmd\MwGpuKmd.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m /v:minimal
+      - name: Build kmttest (D3DKMT page table test, ARM64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm64
+          cl /nologo /O1 /W3 tools\gpu\kmttest\kmttest.c /Fe:kmttest.exe
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Get-ChildItem drivers\MwGpuKmd\ARM64\Release -Recurse -File -Include *.sys, *.pdb, *.cer, *.inf, *.cat | Copy-Item -Destination out
+          Copy-Item kmttest.exe out
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MwGpuKmd-arm64
+          path: out/

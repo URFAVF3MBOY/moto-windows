@@ -1,0 +1,5 @@
+#!/system/bin/sh
+P=/dev/block/by-name/win
+[ -b $P ] || { echo "no $P - create the partition first"; exit 1; }
+umount -f $P 2>/dev/null
+LD_LIBRARY_PATH=/woa/lib:/system/lib64 /woa/bin/mkfs.ntfs -f -L WINMOTO $P && echo "done!"
