@@ -90,18 +90,38 @@ __declspec(dllexport) int vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *ver
 
 void *wsi_get_instance_proc(void *driver_gipa, void *instance, const char *name);
 
+#ifdef _M_ARM64EC
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include "x64calls.h"
+void *x64_callable(const char *name, void *f)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (!f || (VirtualQuery(f, &m, sizeof(m)) && m.Type == MEM_IMAGE)) return f;
+    for (int lo = 0, hi = (int)(sizeof(x64calls) / sizeof(x64calls[0])) - 1; lo <= hi; ) {
+        int i = (lo + hi) / 2, c = strcmp(name, x64calls[i].name);
+        if (!c) { *x64calls[i].real = f; return x64calls[i].ours; }
+        if (c < 0) hi = i - 1; else lo = i + 1;
+    }
+    fprintf(stderr, "pvr_vk: %s: x64 programs can't call it\n", name);
+    return f;
+}
+#else
+void *x64_callable(const char *name, void *f) { (void)name; return f; }
+#endif
+
 __declspec(dllexport) void *vk_icdGetInstanceProcAddr(void *instance, const char *name)
 {
     PFN_gipa g = gipa();
     if (!g) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (void *)vk_icdGetInstanceProcAddr;
-    return wsi_get_instance_proc((void *)g, instance, name);
+    return x64_callable(name, wsi_get_instance_proc((void *)g, instance, name));
 }
 
 __declspec(dllexport) void *vk_icdGetPhysicalDeviceProcAddr(void *instance, const char *name)
 {
     PFN_gipa g = gipa();
-    return g ? wsi_get_instance_proc((void *)g, instance, name) : NULL;
+    return g ? x64_callable(name, wsi_get_instance_proc((void *)g, instance, name)) : NULL;
 }
 
 __declspec(dllexport) void *vkGetInstanceProcAddr(void *instance, const char *name) { return vk_icdGetInstanceProcAddr(instance, name); }

@@ -107,6 +107,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_EnumerateDeviceExtensionProperties(VkPhy
 
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *inst)
 {
+#ifdef _M_ARM64EC
+    a = NULL;
+#endif
     VkInstanceCreateInfo c = *ci;
     fprintf(stderr, "pvr_vk: vkCreateInstance app \"%s\" api %u.%u, extensions:",
             ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName ? ci->pApplicationInfo->pApplicationName : "",
@@ -127,6 +130,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(const VkInstanceCreateInf
 
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *dev)
 {
+#ifdef _M_ARM64EC
+    a = NULL;
+#endif
     VkDeviceCreateInfo c = *ci;
     fprintf(stderr, "pvr_vk: vkCreateDevice extensions:");
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) fprintf(stderr, " %s", ci->ppEnabledExtensionNames[i]);
@@ -1135,19 +1141,20 @@ static PFN_vkVoidFunction wsi_fn(const char *n)
     return NULL;
 }
 
+void *x64_callable(const char *name, void *f);
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL w_GetDeviceProcAddr(VkDevice dev, const char *n)
 {
     PFN_vkVoidFunction f = wsi_fn(n);
     if (f) return f;
     if (!strcmp(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)w_GetDeviceProcAddr;
-    if (dev && (f = host_fn(dev, n)) != NULL) return f;
+    if (dev && (f = host_fn(dev, n)) != NULL) return (PFN_vkVoidFunction)x64_callable(n, (void *)f);
     if (dev && (f = tlog_fn(dev, n)) != NULL) return f;
     f = g_vgdpa(dev, n);
     if (f && getenv("PVR_VK_PROCS")) {
         uintptr_t off; const char *m = elf_where((uintptr_t)f, &off);
         if (m) fprintf(stderr, "pvr_vk: proc %s = %s+0x%llx\n", n, m, (unsigned long long)off);
     }
-    return f;
+    return (PFN_vkVoidFunction)x64_callable(n, (void *)f);
 }
 
 void *wsi_get_instance_proc(void *driver_gipa, void *instance, const char *name)
