@@ -217,9 +217,9 @@ typedef struct _DEVEXT {
 #define DMA_VERIFY     4
 #define DMA_VERIFY_WRITES 8
 #define DMA_VERIFY_SMALL 16
-#define DMA_DEFAULT    0
+#define DMA_DEFAULT    1
 #define DMA_CUR        0x94
-#define BUS_DEFAULT    1
+#define BUS_DEFAULT    2
 #define SD_EDMA        (-5)
 
 static VOID CacheOp(PDEVEXT x, PVOID va, ULONG n, BOOLEAN inval)
