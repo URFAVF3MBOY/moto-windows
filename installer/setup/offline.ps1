@@ -119,6 +119,10 @@ Use-Hive SYSTEM {
         Invoke-Reg add $s /v ImagePath /t REG_EXPAND_SZ /d "System32\drivers\MwPep.sys" /f
         Invoke-Reg add $s /v DisplayName /t REG_SZ /d "MediaTek CPU Performance Control" /f
         Set-Dword "$s\Parameters" Stage 5; Set-Dword "$s\Parameters" Flags 6; Set-Dword "$s\Parameters" Governor 0
+        $p = "$c\Control\Power\User\PowerSchemes\381b4222-f694-41f0-9685-ff5bb260df2e\54533251-82be-4824-96c1-47b60b740d00"
+        $loads = @{ "06cadf0e-64ed-448a-8927-ce7bf90eb35d" = 90; "06cadf0e-64ed-448a-8927-ce7bf90eb35e" = 90; "12a0ab44-fe28-4fa9-b3bd-4b64f44960a6" = 70; "12a0ab44-fe28-4fa9-b3bd-4b64f44960a7" = 70 }
+        try { foreach ($g in $loads.Keys) { foreach ($n in "ACSettingIndex", "DCSettingIndex") { Set-Dword "$p\$g" $n $loads[$g] } } }
+        catch { "  processor heat setting left out ($_)" }
     }
     if ($btNv) { Invoke-Reg add "$c\Services\MwBt\Parameters" /v Nvram /t REG_BINARY /d $btNv /f }
     if ($btAddr) { Invoke-Reg add "$c\Services\MwBt\Parameters" /v Address /t REG_BINARY /d $btAddr /f }
