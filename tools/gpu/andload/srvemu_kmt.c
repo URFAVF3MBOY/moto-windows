@@ -43,7 +43,7 @@ static int setup(void)
         D3DKMT_UMDFILENAMEINFO umd = { KMTUMDVERSION_DX11 };
         D3DKMT_QUERYADAPTERINFO qu = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
         KMT(QueryAdapterInfo, &qu);
-        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpu-probe")) g_adapter = info[i].hAdapter;
+        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpud3d")) g_adapter = info[i].hAdapter;
     }
     if (!g_adapter) { fprintf(stderr, "srvemu(kmt): no PowerVR adapter\n"); return 0; }
     D3DKMT_CREATEDEVICE dev = { 0 };

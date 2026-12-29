@@ -48,7 +48,7 @@ static D3DKMT_HANDLE FindAdapter(void)
         D3DKMT_QUERYADAPTERINFO qu = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
         KMT(QueryAdapterInfo, &qu);
         printf("  UMD \"%ls\"\n", umd.UmdFileName);
-        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpu-probe")) return info[i].hAdapter;
+        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpud3d")) return info[i].hAdapter;
     }
     return 0;
 }
