@@ -4,6 +4,7 @@
 
 #define CSRAM_PA     0x0011B000ULL
 #define MCUSYS_PA    0x1000C000ULL
+#define LVTS_PA      0x10316000ULL
 #define LUT_MAX      32
 #define REG_ENABLE   0x84
 #define REG_PERF     0x88
@@ -52,6 +53,10 @@ static volatile LONG gWant[NDOM], gLo[NDOM], gHi[NDOM];
 static volatile LONG gLowWant[NDOM] = { 0x7fffffff, 0x7fffffff }, gLowLo[NDOM] = { 0x7fffffff, 0x7fffffff };
 static ULONG gGovernor = 1, gGovMs = 50, gHeadroom = 125, gDownSamples = 4;
 static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 5;
+static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
+static volatile PUCHAR gHeat;
+static volatile LONG gCpuC;
+static volatile LONG gCapIx[NDOM];
 static volatile LONG gOwnRuns;
 static volatile LONG gUtil[NDOM];
 static volatile LONG64 gSamples;
@@ -417,6 +422,9 @@ static VOID WriteStatus(VOID)
     PutDword(K, L"BChanges", (ULONG)gDom[1].Changes);
     PutDword(K, L"Governor", gGovernor);
     PutDword(K, L"OwnRuns", (ULONG)gOwnRuns);
+    PutDword(K, L"HeatC", (ULONG)gCpuC);
+    PutDword(K, L"LCap", gDom[0].Mhz[gCapIx[0]]);
+    PutDword(K, L"BCap", gDom[1].Mhz[gCapIx[1]]);
     PutDword(K, L"LUtil", (ULONG)gUtil[0]);
     PutDword(K, L"BUtil", (ULONG)gUtil[1]);
     PutDword(K, L"Samples", (ULONG)gSamples);
@@ -524,8 +532,38 @@ static LONG64 IdleOf(const CPU *C, LONG64 Now)
     return Sum;
 }
 
+static LONG HottestCore(VOID)
+{
+    LONG Best = 0;
+    if (gHeat == NULL) return 0;
+    for (ULONG Ctrl = 0; Ctrl < 3; Ctrl++) {
+        for (ULONG i = 0; i < 4; i++) {
+            ULONG Raw = Rd(gHeat, Ctrl * 0x100 + 0x90 + 4 * i);
+            LONG C = (280460 - (LONG)(((LONG64)(Raw & 0xFFFF) * 250460) >> 14)) / 1000;
+            if (!(Raw & 0x10000)) continue;
+            if (C > Best && C < 130) Best = C;
+        }
+    }
+    return Best;
+}
+
+static VOID HeatCap(VOID)
+{
+    LONG C = HottestCore();
+    gCpuC = C;
+    for (ULONG d = 0; d < NDOM; d++) {
+        DOM *D = &gDom[d];
+        LONG Ix = gCapIx[d];
+        if (gWarm == 0 || C == 0) Ix = 0;
+        else if (C >= (LONG)gWarm && (ULONG)Ix + 1 < D->Count && D->Mhz[Ix + 1] >= gWarmMhz) Ix++;
+        else if (C <= (LONG)gCool && Ix > 0) Ix--;
+        gCapIx[d] = Ix;
+    }
+}
+
 static VOID OwnThread(PVOID Ctx)
 {
+    LONG64 HeatAt = 0, Freq = 0;
     LONG64 Was[NCPU] = { 0 }, T0, T;
     ULONG Low[NDOM] = { 0 }, Peak[NDOM] = { 0 };
     LARGE_INTEGER Wait;
@@ -539,13 +577,21 @@ static VOID OwnThread(PVOID Ctx)
         for (ULONG c = 0; c < NCPU; c++) n += gCpu[c].Registered && gCpu[c].IdleSum != 0;
         if (n == NCPU) break;
     }
-    T0 = KeQueryPerformanceCounter(NULL).QuadPart;
+    {
+        LARGE_INTEGER F;
+        T0 = KeQueryPerformanceCounter(&F).QuadPart;
+        Freq = F.QuadPart;
+    }
     for (ULONG c = 0; c < NCPU; c++) Was[c] = IdleOf(&gCpu[c], T0);
     InterlockedExchange(&gOwnRuns, 1);
     for (;;) {
         KeDelayExecutionThread(KernelMode, FALSE, &Wait);
         T = KeQueryPerformanceCounter(NULL).QuadPart;
         if (T <= T0) continue;
+        if (T - HeatAt >= Freq / 2) {
+            HeatAt = T;
+            HeatCap();
+        }
         for (ULONG d = 0; d < NDOM; d++) {
             DOM *D = &gDom[d];
             ULONG Max = 0, I, Want, Hi = (ULONG)gHi[d];
@@ -559,6 +605,7 @@ static VOID OwnThread(PVOID Ctx)
             }
             gUtil[d] = (LONG)Max;
             if (Hi < D->Mhz[D->Count - 1] || Hi > D->Mhz[0]) Hi = D->Mhz[0];
+            if (Hi > D->Mhz[gCapIx[d]]) Hi = D->Mhz[gCapIx[d]];
             Want = Max >= 95 ? D->Mhz[0] : D->Mhz[D->Index] * Max * gOwnRoom / 10000;
             I = PickIndex(D, D->Mhz[D->Count - 1], Hi, Want);
             if (I < (ULONG)D->Index || D->Mhz[D->Index] > Hi) {
@@ -634,6 +681,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     gCsram = MmMapIoSpaceEx(Pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     Pa.QuadPart = MCUSYS_PA;
     gMcu = MmMapIoSpaceEx(Pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    Pa.QuadPart = LVTS_PA;
+    gHeat = MmMapIoSpaceEx(Pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (gCsram == NULL || gMcu == NULL) {
         return Done(RegistryPath, 1, STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -661,6 +710,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             ReadParam(K, L"DownSamples", &gDownSamples);
             ReadParam(K, L"Own", &gOwn);
             ReadParam(K, L"OwnMs", &gOwnMs);
+            ReadParam(K, L"WarmC", &gWarm);
+            ReadParam(K, L"CoolC", &gCool);
+            ReadParam(K, L"WarmMhz", &gWarmMhz);
             ReadParam(K, L"OwnRoomPct", &gOwnRoom);
             ReadParam(K, L"OwnDownSamples", &gOwnDown);
             if (gOwnMs < 5 || gOwnMs > 1000) gOwnMs = 20;
