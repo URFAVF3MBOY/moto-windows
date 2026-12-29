@@ -1373,6 +1373,38 @@ static PFN_vkVoidFunction host_fn(VkDevice dev, const char *n)
     return f;
 }
 
+static VkResult wait_semaphores(PFN_vkWaitSemaphores f, VkDevice dev, const VkSemaphoreWaitInfo *wi, uint64_t ns)
+{
+    static __declspec(thread) HANDLE tm;
+    LARGE_INTEGER q, t0, t;
+    unsigned seen = srvemu_writes();
+    VkResult r = f(dev, wi, 0);
+    if (r != VK_TIMEOUT || !ns) return r;
+    if (!tm && !(tm = CreateWaitableTimerExW(NULL, NULL, 2 , TIMER_ALL_ACCESS))) return f(dev, wi, ns);
+    QueryPerformanceFrequency(&q);
+    QueryPerformanceCounter(&t0);
+    for (;;) {
+        QueryPerformanceCounter(&t);
+        uint64_t us = (uint64_t)(t.QuadPart - t0.QuadPart) * 1000000 / q.QuadPart;
+        if (us >= ns / 1000) break;
+        if (!srvemu_wait_writes(seen, 4)) {
+            LARGE_INTEGER due;
+            due.QuadPart = us < 50000 ? -5000 : -20000;
+            if (!SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE) || WaitForSingleObject(tm, 100) != WAIT_OBJECT_0) Sleep(1);
+        }
+        seen = srvemu_writes();
+        if ((r = f(dev, wi, 0)) != VK_TIMEOUT) break;
+    }
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL w_WaitSemaphores(VkDevice dev, const VkSemaphoreWaitInfo *wi, uint64_t ns)
+{
+    static PFN_vkWaitSemaphores f;
+    if (!f) f = (PFN_vkWaitSemaphores)g_vgdpa(dev, "vkWaitSemaphores");
+    if (!f) f = (PFN_vkWaitSemaphores)g_vgdpa(dev, "vkWaitSemaphoresKHR");
+    return f ? wait_semaphores(f, dev, wi, ns) : VK_ERROR_DEVICE_LOST;
+}
+
 static PFN_vkVoidFunction wsi_fn(const char *n)
 {
 #define W(name, fn) if (!strcmp(n, name)) return (PFN_vkVoidFunction)fn;
@@ -1399,6 +1431,8 @@ static PFN_vkVoidFunction wsi_fn(const char *n)
     W("vkGetSwapchainImagesKHR", w_GetSwapchainImagesKHR)
     W("vkAcquireNextImageKHR", w_AcquireNextImageKHR)
     W("vkQueuePresentKHR", w_QueuePresentKHR)
+    W("vkWaitSemaphores", w_WaitSemaphores)
+    W("vkWaitSemaphoresKHR", w_WaitSemaphores)
     return NULL;
 }
 

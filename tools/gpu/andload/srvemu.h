@@ -61,6 +61,8 @@ unsigned long __stdcall srvemu_ticks(void *arg);
 int srvemu_open_shared_fence(void *nt);
 int srvemu_signal_shared_fence(int id, uint64_t value);
 int srvemu_dup(int fd);
+unsigned srvemu_writes(void);
+int srvemu_wait_writes(unsigned seen, uint32_t ms);
 #ifdef _WIN32
 extern __declspec(thread) void *srvemu_tag;
 #endif

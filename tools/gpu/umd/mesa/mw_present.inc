@@ -639,12 +639,49 @@ mw_runtime_cleanup(Device *dev)
    }
 }
 
+template <typename... A> static bool mw_edge_copy(Device *, A...) { return false; }
+static bool
+mw_edge_copy(Device *dev, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT, UINT, UINT, D3D10DDI_HRESOURCE hSrc, UINT srcSub, const D3D10_DDI_BOX *box)
+{
+   static int on = -1;
+   if (on < 0) {
+      DWORD v = 0, n = sizeof(v);
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "MwEdges", RRF_RT_REG_DWORD, NULL, &v, &n))
+         v = 0;
+      on = mw_is_dwm() && v != 1;
+   }
+   Resource *dst = CastResource(hDst), *src = CastResource(hSrc);
+   if (!on || !dst || dst->buffer || !dst->resource)
+      return false;
+   struct pipe_resource *d = dst->resource;
+   const bool line = box && src && !src->buffer && src->resource && !dstSub && !srcSub && box->right > box->left && box->bottom > box->top &&
+                     (box->right - box->left == 1 || box->bottom - box->top == 1) && (src->resource->bind & PIPE_BIND_RENDER_TARGET) &&
+                     !(d->bind & PIPE_BIND_RENDER_TARGET) && (d->bind & PIPE_BIND_SAMPLER_VIEW) && !d->last_level && d->array_size <= 1 &&
+                     src->resource->width0 * src->resource->height0 >= 65536;
+   if (!line || !dev->pipe->clear_texture) {
+      dst->mw_empty = false;
+      return false;
+   }
+   if (!dst->mw_empty) {
+      static const uint32_t zero[4] = { 0, 0, 0, 0 };
+      struct pipe_box all;
+      u_box_2d(0, 0, d->width0, d->height0, &all);
+      dev->pipe->clear_texture(dev->pipe, d, 0, &all, zero);
+      dst->mw_empty = true;
+      MW_LOG_FIRST(8, "edge texture %ux%u format %u, line %ldx%ld", d->width0, d->height0, (unsigned)d->format,
+                   (long)(box->right - box->left), (long)(box->bottom - box->top));
+   }
+   return true;
+}
+
 template <int K, typename F> struct mw_wrap;
 template <int K, typename... A> struct mw_wrap<K, void (APIENTRY *)(D3D10DDI_HDEVICE, A...)> {
    static void (APIENTRY *orig)(D3D10DDI_HDEVICE, A...);
    static void APIENTRY call(D3D10DDI_HDEVICE h, A... a)
    {
       Device *dev = CastDevice(h);
+      if (K == 6 && mw_edge_copy(dev, a...))
+         return;
       mw_shared_refresh(dev);
       dev->mw_dirty = (K == 5 || K == 6 || K == 8 || K == 9) ? 2 : dev->mw_dirty ? dev->mw_dirty : 1;
       if (K == 5 || K == 6 || K == 8)

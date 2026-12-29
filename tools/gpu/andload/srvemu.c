@@ -386,6 +386,7 @@ static SRWLOCK g_deflock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_defcv = CONDITION_VARIABLE_INIT;
 static CONDITION_VARIABLE g_drained = CONDITION_VARIABLE_INIT;
 static int g_ndef;
+static unsigned g_writes;
 static DWORD WINAPI defer_thread(void *arg)
 {
     (void)arg;
@@ -405,6 +406,7 @@ static DWORD WINAPI defer_thread(void *arg)
                 uint64_t *n = g_def[i].ticket & SRVEMU_TICKET_RENDER ? &nextr : &next;
                 if (!*n || g_def[i].ticket < *n) *n = g_def[i].ticket;
             }
+        if (wrote) g_writes++;
         ReleaseSRWLockExclusive(&g_deflock);
         if (wrote) WakeAllConditionVariable(&g_drained);
         if (nextr && B->wait_any) B->wait_any(next, nextr, 100);
@@ -412,13 +414,25 @@ static DWORD WINAPI defer_thread(void *arg)
     }
     return 0;
 }
+unsigned srvemu_writes(void) { return *(volatile unsigned *)&g_writes; }
+int srvemu_wait_writes(unsigned seen, uint32_t ms)
+{
+    int r = 1;
+    AcquireSRWLockShared(&g_deflock);
+    if (g_writes == seen) {
+        r = g_ndef != 0;
+        if (r) SleepConditionVariableSRW(&g_drained, &g_deflock, ms, CONDITION_VARIABLE_LOCKMODE_SHARED);
+    }
+    ReleaseSRWLockShared(&g_deflock);
+    return r;
+}
 static void defer_updates(uint64_t ticket, uint32_t n, const uint64_t *blk, const uint32_t *off, const uint32_t *val)
 {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     BOOL pending;
     if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
         HANDLE t = CreateThread(NULL, 0, defer_thread, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+        if (t) { SetThreadPriority(t, THREAD_PRIORITY_HIGHEST); CloseHandle(t); }
         InitOnceComplete(&once, 0, NULL);
     }
     if (!n || !blk || !off || !val) return;
