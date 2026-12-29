@@ -28,6 +28,7 @@ typedef struct _DOM {
 typedef struct _CPU {
     ULONG   Dom;
     BOOLEAN Registered;
+    volatile LONG64 IdleSum, IdleSince;
 } CPU;
 
 static DOM gDom[NDOM] = {
@@ -50,6 +51,8 @@ static ULONG gFlags;
 static volatile LONG gWant[NDOM], gLo[NDOM], gHi[NDOM];
 static volatile LONG gLowWant[NDOM] = { 0x7fffffff, 0x7fffffff }, gLowLo[NDOM] = { 0x7fffffff, 0x7fffffff };
 static ULONG gGovernor = 1, gGovMs = 50, gHeadroom = 125, gDownSamples = 4;
+static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 5;
+static volatile LONG gOwnRuns;
 static volatile LONG gUtil[NDOM];
 static volatile LONG64 gSamples;
 static UNICODE_STRING gStatusKey;
@@ -297,8 +300,14 @@ static BOOLEAN ProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             P->Status = STATUS_NOT_SUPPORTED;
             return TRUE;
         }
+        C->IdleSince = KeQueryPerformanceCounter(NULL).QuadPart;
         __dsb(_ARM64_BARRIER_SY);
         __wfi();
+        {
+            LONG64 Since = C->IdleSince;
+            C->IdleSince = 0;
+            C->IdleSum += KeQueryPerformanceCounter(NULL).QuadPart - Since;
+        }
         InterlockedIncrement64(&gIdle);
         P->Status = STATUS_SUCCESS;
         return TRUE;
@@ -361,6 +370,10 @@ static BOOLEAN ProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         gHi[C->Dom] = (LONG)P->MaximumPerformance;
         if ((LONG)P->DesiredPerformance < gLowWant[C->Dom]) gLowWant[C->Dom] = (LONG)P->DesiredPerformance;
         if ((LONG)P->MinimumPerformance < gLowLo[C->Dom]) gLowLo[C->Dom] = (LONG)P->MinimumPerformance;
+        if (gOwnRuns) {
+            P->DesiredPerformance = D->Mhz[D->Index];
+            return TRUE;
+        }
         I = PickIndex(D, Lo, Hi, P->DesiredPerformance);
         SetIndex(D, I);
         P->DesiredPerformance = D->Mhz[I];
@@ -403,6 +416,7 @@ static VOID WriteStatus(VOID)
     PutDword(K, L"LChanges", (ULONG)gDom[0].Changes);
     PutDword(K, L"BChanges", (ULONG)gDom[1].Changes);
     PutDword(K, L"Governor", gGovernor);
+    PutDword(K, L"OwnRuns", (ULONG)gOwnRuns);
     PutDword(K, L"LUtil", (ULONG)gUtil[0]);
     PutDword(K, L"BUtil", (ULONG)gUtil[1]);
     PutDword(K, L"Samples", (ULONG)gSamples);
@@ -503,6 +517,68 @@ static VOID GovernorThread(PVOID Ctx)
     }
 }
 
+static LONG64 IdleOf(const CPU *C, LONG64 Now)
+{
+    LONG64 Sum = C->IdleSum, Since = C->IdleSince;
+    if (Since && Now > Since) Sum += Now - Since;
+    return Sum;
+}
+
+static VOID OwnThread(PVOID Ctx)
+{
+    LONG64 Was[NCPU] = { 0 }, T0, T;
+    ULONG Low[NDOM] = { 0 }, Peak[NDOM] = { 0 };
+    LARGE_INTEGER Wait;
+    UNREFERENCED_PARAMETER(Ctx);
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    Wait.QuadPart = -(LONGLONG)gOwnMs * 10000;
+    for (;;) {
+        ULONG n = 0;
+        KeDelayExecutionThread(KernelMode, FALSE, &Wait);
+        for (ULONG c = 0; c < NCPU; c++) n += gCpu[c].Registered && gCpu[c].IdleSum != 0;
+        if (n == NCPU) break;
+    }
+    T0 = KeQueryPerformanceCounter(NULL).QuadPart;
+    for (ULONG c = 0; c < NCPU; c++) Was[c] = IdleOf(&gCpu[c], T0);
+    InterlockedExchange(&gOwnRuns, 1);
+    for (;;) {
+        KeDelayExecutionThread(KernelMode, FALSE, &Wait);
+        T = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (T <= T0) continue;
+        for (ULONG d = 0; d < NDOM; d++) {
+            DOM *D = &gDom[d];
+            ULONG Max = 0, I, Want, Hi = (ULONG)gHi[d];
+            for (ULONG c = D->FirstCpu; c < D->FirstCpu + D->Members; c++) {
+                LONG64 Now = IdleOf(&gCpu[c], T), Idle = Now - Was[c];
+                ULONG B;
+                Was[c] = Now;
+                if (Idle < 0) Idle = 0;
+                B = Idle >= T - T0 ? 0 : (ULONG)(100 - Idle * 100 / (T - T0));
+                if (B > Max) Max = B;
+            }
+            gUtil[d] = (LONG)Max;
+            if (Hi < D->Mhz[D->Count - 1] || Hi > D->Mhz[0]) Hi = D->Mhz[0];
+            Want = Max >= 95 ? D->Mhz[0] : D->Mhz[D->Index] * Max * gOwnRoom / 10000;
+            I = PickIndex(D, D->Mhz[D->Count - 1], Hi, Want);
+            if (I < (ULONG)D->Index || D->Mhz[D->Index] > Hi) {
+                SetIndex(D, I);
+                Low[d] = Peak[d] = 0;
+            } else if (I > (ULONG)D->Index) {
+                if (Want > Peak[d]) Peak[d] = Want;
+                if (++Low[d] >= gOwnDown) {
+                    SetIndex(D, PickIndex(D, D->Mhz[D->Count - 1], Hi, Peak[d]));
+                    Low[d] = Peak[d] = 0;
+                }
+            } else {
+                Low[d] = Peak[d] = 0;
+            }
+        }
+        T0 = T;
+        gSamples++;
+    }
+}
+
 static VOID ReadParam(HANDLE K, PCWSTR Name, ULONG *Out)
 {
     UNICODE_STRING N;
@@ -583,6 +659,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             ReadParam(K, L"IntervalMs", &gGovMs);
             ReadParam(K, L"HeadroomPct", &gHeadroom);
             ReadParam(K, L"DownSamples", &gDownSamples);
+            ReadParam(K, L"Own", &gOwn);
+            ReadParam(K, L"OwnMs", &gOwnMs);
+            ReadParam(K, L"OwnRoomPct", &gOwnRoom);
+            ReadParam(K, L"OwnDownSamples", &gOwnDown);
+            if (gOwnMs < 5 || gOwnMs > 1000) gOwnMs = 20;
+            if (gOwnRoom < 100 || gOwnRoom > 300) gOwnRoom = 125;
+            if (gOwnDown == 0 || gOwnDown > 100) gOwnDown = 5;
             if (gGovMs < 10 || gGovMs > 1000) gGovMs = 50;
             if (gHeadroom < 100 || gHeadroom > 300) gHeadroom = 125;
             if (gDownSamples == 0 || gDownSamples > 100) gDownSamples = 4;
@@ -629,6 +712,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, StatusThread, NULL))) {
+        ZwClose(Thread);
+    }
+    if (gOwn && gStage >= 4 && NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, OwnThread, NULL))) {
         ZwClose(Thread);
     }
     return Done(RegistryPath, 5, STATUS_SUCCESS);
