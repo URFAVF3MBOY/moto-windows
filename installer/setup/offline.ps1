@@ -75,6 +75,10 @@ if ($have -contains "MwGpuKmd") {
     Copy-Item $gpu "$sys\" -Force
     if (-not (Test-Path "$sys\vulkan-1.dll")) { Copy-Item "$root\files\vulkan-1.dll" "$sys\" }
     [IO.File]::WriteAllText("$sys\pvr_vk.json", '{ "file_format_version": "1.0.0", "ICD": { "library_path": "pvr_vk.dll", "api_version": "1.1.0" } }')
+    if (Test-Path "$root\files\mwtemp.exe") {
+        New-Item -ItemType Directory -Force "$W\Program Files\MwTools" | Out-Null
+        Copy-Item "$root\files\mwtemp.exe" "$W\Program Files\MwTools\" -Force
+    }
     New-Item -ItemType Directory -Force "$W\mwgpu\logs" | Out-Null
     & icacls.exe "$W\mwgpu\logs" /grant "*S-1-1-0:(OI)(CI)F" /grant "*S-1-15-2-1:(OI)(CI)F" | Out-Null
     & icacls.exe "$W\mwgpu\logs" /setintegritylevel "(OI)(CI)low" | Out-Null
@@ -154,6 +158,9 @@ if (Test-Path $user) {
 }
 Use-Hive SOFTWARE {
     param($h)
+    if (Test-Path "$W\Program Files\MwTools\mwtemp.exe") {
+        Invoke-Reg add "$h\Microsoft\Windows\CurrentVersion\Run" /v MwTemp /t REG_SZ /d "C:\Program Files\MwTools\mwtemp.exe" /f
+    }
     Set-Dword "$h\Microsoft\Windows\CurrentVersion\OOBE" BypassNRO 1
 }
 "  settings written"

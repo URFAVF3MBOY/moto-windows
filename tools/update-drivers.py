@@ -49,7 +49,7 @@ LOCAL = {"build-out/andload/pvr_vk.dll": "pvr_vk.dll", "build-out/andload-ec/pvr
          "build-out/forward/MwGpuUmd.dll": "MwGpuUmd.dll", "build-out/forward/MwGpuGl.dll": "MwGpuGl.dll",
          "build-out/usb/ci/MwUsbIo.sys": "usb/MwUsbIo.sys",
          "build-out/usb/mwusbd.exe": "usb/mwusbd.exe", "build-out/usb/mwagent.exe": "usb/mwagent.exe", "build-out/usb/mwvnc.exe": "usb/mwvnc.exe",
-         "build-out/usb/mwhost.exe": "usb/mwhost.exe"}
+         "build-out/usb/mwhost.exe": "usb/mwhost.exe", "build-out/mwtemp.exe": "mwtemp.exe"}
 (FILES / "usb").mkdir(parents=True, exist_ok=True)
 for src, name in LOCAL.items():
     if (ROOT / src).exists():

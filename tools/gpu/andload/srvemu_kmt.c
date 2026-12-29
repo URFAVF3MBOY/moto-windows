@@ -182,18 +182,75 @@ static void *k_alloc(uint64_t size, void **bh)
     return k->cpu;
 }
 
+#define K_FOREIGN 256
+static kalloc *g_foreign[K_FOREIGN];
+static SRWLOCK g_foreignlock = SRWLOCK_INIT;
 static void *k_foreign(uint32_t allocation, uint32_t paging_queue, volatile uint64_t *paging_fence, void *cpu, uint64_t size)
 {
     kalloc *k = calloc(1, sizeof(*k));
     if (!k) return NULL;
     k->h = allocation; k->size = size; k->cpu = cpu; k->pq = paging_queue; k->pqfence = (volatile UINT64 *)paging_fence;
+    AcquireSRWLockExclusive(&g_foreignlock);
+    for (int i = 0; i < K_FOREIGN; i++) if (!g_foreign[i]) { g_foreign[i] = k; break; }
+    ReleaseSRWLockExclusive(&g_foreignlock);
     return k;
+}
+
+static void foreign_back(void)
+{
+    static int off = -1, stat;
+    if (off < 0) { stat = getenv("SRVEMU_BACKSTAT") != NULL; off = getenv("SRVEMU_NOBACK") != NULL; }
+    if (off) return;
+    static D3DKMT_HANDLE list[K_FOREIGN];
+    static UINT prio[K_FOREIGN];
+    unsigned char done[K_FOREIGN] = { 0 };
+    LARGE_INTEGER t0, t1, f;
+    UINT all = 0;
+    if (stat) QueryPerformanceCounter(&t0);
+    AcquireSRWLockShared(&g_foreignlock);
+    for (int i = 0; i < K_FOREIGN; i++) {
+        if (!g_foreign[i] || done[i]) continue;
+        const D3DKMT_HANDLE pq = g_foreign[i]->pq;
+        volatile UINT64 *fence = g_foreign[i]->pqfence;
+        UINT n = 0;
+        for (int k = i; k < K_FOREIGN; k++)
+            if (g_foreign[k] && g_foreign[k]->pq == pq) { list[n] = g_foreign[k]->h; prio[n++] = D3DDDI_ALLOCATIONPRIORITY_NORMAL; done[k] = 1; }
+        all += n;
+        for (UINT at = 0, step = n; at < n; at += step) {
+            D3DDDI_MAKERESIDENT res = { 0 };
+            res.hPagingQueue = pq;
+            res.NumAllocations = step;
+            res.AllocationList = &list[at];
+            res.PriorityList = &prio[at];
+            NTSTATUS s = KMT(MakeResident, &res);
+            if (s < 0 && step > 1) { step = 1; at = (UINT)-1; continue; }
+            int ms = 0;
+            if (s >= 0 && res.PagingFenceValue && fence)
+                for (; ms < 1000 && *fence < res.PagingFenceValue; ms++) Sleep(1);
+            static int told;
+            if ((s < 0 || ms) && told++ < 20)
+                fprintf(stderr, "srvemu(kmt): %u shared allocations back: %08lx after %d ms\n", step, (unsigned long)s, ms);
+        }
+    }
+    ReleaseSRWLockShared(&g_foreignlock);
+    if (stat && all) {
+        static LONGLONG sum; static int cnt;
+        QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
+        sum += t1.QuadPart - t0.QuadPart;
+        if (++cnt % 100 == 0) { fprintf(stderr, "srvemu(kmt): back: %u allocations, %.1f us a job\n", all, sum * 1e4 / f.QuadPart); sum = 0; }
+    }
 }
 
 static void k_free(void *bh)
 {
     kalloc *k = bh;
-    if (k->pq) { free(k); return; }
+    if (k->pq) {
+        AcquireSRWLockExclusive(&g_foreignlock);
+        for (int i = 0; i < K_FOREIGN; i++) if (g_foreign[i] == k) g_foreign[i] = NULL;
+        ReleaseSRWLockExclusive(&g_foreignlock);
+        free(k);
+        return;
+    }
     for (int i = 0; i < K_TRACK; i++) if (g_track[i] == k) g_track[i] = NULL;
     D3DKMT_UNLOCK2 ul = { 0 };
     ul.hDevice = g_device; ul.hAllocation = k->h;
@@ -436,6 +493,7 @@ static int k_submit(void *ctx, int fence, const void *cmd, uint32_t size, UINT64
     static int nodsb = -1;
     if (nodsb < 0) nodsb = getenv("SRVEMU_NODSB") != NULL;
     if (!nodsb) __dsb(_ARM64_BARRIER_SY);
+    foreign_back();
     D3DKMT_SUBMITCOMMAND sub = { 0 };
     sub.Commands = 0x8000000000ull;
     sub.CommandLength = 64;
