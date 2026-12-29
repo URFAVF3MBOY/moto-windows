@@ -161,4 +161,37 @@ mw_pace(void)
    }
 }
 
+static char *mw_swap_from;
+
+static __declspec(noinline) void
+mw_swap_seen(void)
+{
+   static int off = -1;
+   void *f[4];
+   HMODULE gl = GetModuleHandleA("opengl32.dll"), m;
+   if (off < 0)
+      off = GetEnvironmentVariableA("MW_SWAPWAIT", NULL, 0) != 0;
+   if (off || mw_swap_from || !gl)
+      return;
+   for (int i = 0, n = CaptureStackBackTrace(1, 4, f, NULL); i < n; i++) {
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (char *)f[i], &m) && m == gl) {
+         mw_swap_from = (char *)f[i];
+         return;
+      }
+   }
+}
+
+int mw_swap_finish(void);
+__declspec(noinline) int
+mw_swap_finish(void)
+{
+   void *f[5];
+   if (!mw_swap_from)
+      return 0;
+   for (int i = 0, n = CaptureStackBackTrace(1, 5, f, NULL); i < n; i++)
+      if ((char *)f[i] < mw_swap_from && (char *)f[i] > mw_swap_from - 0x80)
+         return 1;
+   return 0;
+}
+
 #endif

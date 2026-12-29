@@ -396,13 +396,17 @@ jobs:
           $i = $c.IndexOf("`nDrvSwapBuffers(HDC hdc)")
           $j = if ($i -ge 0) { $c.IndexOf($o, $i) } else { -1 }
           if ($j -lt 0 -or $j - $i -gt 400) { throw "stw_framebuffer.c: DrvSwapBuffers" }
-          $c = $c.Substring(0, $j) + "   BOOL shown = stw_framebuffer_swap_locked(hdc, fb);`n   if (shown)`n      mw_pace();`n   return shown;`n}" + $c.Substring($j + $o.Length)
+          $c = $c.Substring(0, $j) + "   mw_swap_seen();`n   BOOL shown = stw_framebuffer_swap_locked(hdc, fb);`n   if (shown)`n      mw_pace();`n   return shown;`n}" + $c.Substring($j + $o.Length)
           $a = "`n#include `"stw_ext_interop.h`""
           if (-not $c.Contains($a)) { $a = "`n#include `"stw_framebuffer.h`"" }
           $c = Once $c $a 1 "stw_framebuffer.c"
           $o = "   if (interval != 0 && !fb->winsys_framebuffer) {"
           $c = (Once $c $o 1 "stw_framebuffer.c").Replace($o, "   if (interval != 0 && !fb->winsys_framebuffer && !stw_dev->zink) {")
           Set-Content $sf $c.Replace($a, $a + "`n" + (Get-Content tools\gpu\umd\mesa\mw_pace.inc -Raw))
+          $mc = "mesa\src\mesa\main\context.c"
+          $c = (Get-Content $mc -Raw).Replace("`r`n", "`n")
+          $o = "void GLAPIENTRY`n_mesa_Finish(void)`n{`n   GET_CURRENT_CONTEXT(ctx);`n   ASSERT_OUTSIDE_BEGIN_END(ctx);`n"
+          Set-Content $mc (Once $c $o 1 "context.c").Replace($o, "extern int mw_swap_finish(void);`n$o`n   if (mw_swap_finish())`n      return;`n")
           $st = "mesa\src\gallium\frontends\wgl\stw_st.c"
           $c = (Get-Content $st -Raw).Replace("`r`n", "`n")
           $o = "   if (flags & ST_FLUSH_END_OF_FRAME && !stwfb->fb->winsys_framebuffer)"
