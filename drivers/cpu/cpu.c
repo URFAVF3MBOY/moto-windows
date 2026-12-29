@@ -52,7 +52,7 @@ static ULONG gFlags;
 static volatile LONG gWant[NDOM], gLo[NDOM], gHi[NDOM];
 static volatile LONG gLowWant[NDOM] = { 0x7fffffff, 0x7fffffff }, gLowLo[NDOM] = { 0x7fffffff, 0x7fffffff };
 static ULONG gGovernor = 1, gGovMs = 50, gHeadroom = 125, gDownSamples = 4;
-static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 5;
+static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 2;
 static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
 static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
@@ -565,7 +565,7 @@ static VOID OwnThread(PVOID Ctx)
 {
     LONG64 HeatAt = 0, Freq = 0;
     LONG64 Was[NCPU] = { 0 }, T0, T;
-    ULONG Low[NDOM] = { 0 }, Peak[NDOM] = { 0 };
+    ULONG Low[NDOM] = { 0 }, Peak[NDOM] = { 0 }, Avg[NDOM] = { 0 };
     LARGE_INTEGER Wait;
     UNREFERENCED_PARAMETER(Ctx);
 
@@ -606,7 +606,13 @@ static VOID OwnThread(PVOID Ctx)
             gUtil[d] = (LONG)Max;
             if (Hi < D->Mhz[D->Count - 1] || Hi > D->Mhz[0]) Hi = D->Mhz[0];
             if (Hi > D->Mhz[gCapIx[d]]) Hi = D->Mhz[gCapIx[d]];
-            Want = Max >= 95 ? D->Mhz[0] : D->Mhz[D->Index] * Max * gOwnRoom / 10000;
+            {
+                ULONG Ms = (ULONG)((T - T0) * 1000 / Freq), Used = D->Mhz[D->Index] * Max * 16 / 100;
+                ULONG Part = Ms >= 64 ? 1024 : Ms * 1024 / (Ms + 37);
+                Avg[d] = (ULONG)((LONG)Avg[d] + ((LONG)Used - (LONG)Avg[d]) * (LONG)Part / 1024);
+            }
+            Want = Avg[d] * gOwnRoom / 1600;
+            if (Max >= 95 && Want < D->Mhz[D->Index] * 3 / 2) Want = D->Mhz[D->Index] * 3 / 2;
             I = PickIndex(D, D->Mhz[D->Count - 1], Hi, Want);
             if (I < (ULONG)D->Index || D->Mhz[D->Index] > Hi) {
                 SetIndex(D, I);
@@ -717,7 +723,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             ReadParam(K, L"OwnDownSamples", &gOwnDown);
             if (gOwnMs < 5 || gOwnMs > 1000) gOwnMs = 20;
             if (gOwnRoom < 100 || gOwnRoom > 300) gOwnRoom = 125;
-            if (gOwnDown == 0 || gOwnDown > 100) gOwnDown = 5;
+            if (gOwnDown == 0 || gOwnDown > 100) gOwnDown = 2;
             if (gGovMs < 10 || gGovMs > 1000) gGovMs = 50;
             if (gHeadroom < 100 || gHeadroom > 300) gHeadroom = 125;
             if (gDownSamples == 0 || gDownSamples > 100) gDownSamples = 4;
