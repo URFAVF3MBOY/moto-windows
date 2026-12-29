@@ -6,6 +6,16 @@
 #include <string.h>
 
 __declspec(dllimport) PVOID MmMapIoSpaceEx(LARGE_INTEGER PhysicalAddress, SIZE_T NumberOfBytes, ULONG Protect);
+__declspec(dllimport) PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress);
+typedef struct { ULONG64 Opaque[4]; } MW_EVENT;
+__declspec(dllimport) VOID     KeInitializeEvent(MW_EVENT *Event, int Type, BOOLEAN State);
+__declspec(dllimport) LONG     KeSetEvent(MW_EVENT *Event, LONG Increment, BOOLEAN Wait);
+__declspec(dllimport) VOID     KeClearEvent(MW_EVENT *Event);
+__declspec(dllimport) LONG     KeWaitForSingleObject(PVOID Object, int Reason, char Mode, BOOLEAN Alertable, LARGE_INTEGER *Timeout);
+typedef VOID MW_TIMER_CB(PVOID Timer, PVOID Context);
+__declspec(dllimport) PVOID    ExAllocateTimer(MW_TIMER_CB *Callback, PVOID Context, ULONG Attributes);
+__declspec(dllimport) BOOLEAN  ExSetTimer(PVOID Timer, LONGLONG Due, LONGLONG Period, PVOID Parameters);
+#define MW_TIMER_HIGH_RESOLUTION 4
 #define MW_PAGE_READWRITE  0x04
 #define MW_PAGE_NOCACHE    0x200
 
@@ -23,7 +33,7 @@ __declspec(dllimport) PVOID MmMapIoSpaceEx(LARGE_INTEGER PhysicalAddress, SIZE_T
 #define ASC_INVALID_FIELD 0x24
 #define ASC_WRITE_PROTECT 0x27
 #define ASC_NO_MEDIUM  0x3A
-#define MAX_XFER       (64 * 1024)
+#define MAX_XFER       (512 * 1024)
 #define IO_LOG_MAX     64
 
 #define LOG_PA         0x232000000ULL
@@ -121,12 +131,44 @@ static VOID   SdStall(UINT32 us)
     StorPortStallExecution(us);
 }
 
+static MW_EVENT g_TimerEvent;
+static PVOID    g_Timer;
+static VOID TimerFired(PVOID Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    KeSetEvent((MW_EVENT *)Context, 0, FALSE);
+}
+
+static BOOLEAN WaitUntil(BOOLEAN (*done)(VOID), ULONG us)
+{
+    ULONG t;
+    for (t = 0; t < 50; t += 5) {
+        if (done()) return TRUE;
+        StorPortStallExecution(5);
+    }
+    while (t < us) {
+        LARGE_INTEGER limit;
+        if (done()) return TRUE;
+        limit.QuadPart = -200000;
+        if (g_Timer) {
+            KeClearEvent(&g_TimerEvent);
+            ExSetTimer(g_Timer, -2500, 0, NULL);
+            KeWaitForSingleObject(&g_TimerEvent, 0, 0, FALSE, &limit);
+        } else {
+            StorPortStallExecution(250);
+        }
+        t += 250;
+    }
+    return done();
+}
+
 #define STATIC         static
 #define SD_NO_PMIC
 #define SD_R32(pa)     SdRd32 (pa)
 #define SD_W32(pa, v)  SdWr32 ((pa), (v))
 #define SD_STALL(us)   SdStall (us)
 #define SD_LOG(x)      Log x
+#define SD_WAIT_UNTIL(fn, us) WaitUntil ((fn), (us))
 #pragma warning(disable: 4505)
 #include "..\..\uefi\Platforms\Motorola\cancunnPkg\Drivers\MwSdDxe\SdCore.c"
 
@@ -139,7 +181,199 @@ typedef struct _DEVEXT {
     ULONG                Count;
     BOOLEAN              Write;
     ULONG                IoLog;
+    PSTOR_SCATTER_GATHER_LIST Sg;
+    PULONG               Desc;
+    ULONG64              DescPa;
+    ULONG                DmaMode;
+    ULONG                DmaBad;
+    ULONG                Line;
+    ULONG                Granule;
+    volatile LONG        DataInt;
+    MW_EVENT             DataEvent;
+    STOR_DPC             DataDpc;
 } DEVEXT, *PDEVEXT;
+
+#define DMA_SA_H4      0x8C
+#define DMA_SA         0x90
+#define DMA_CTRL       0x98
+#define DMA_CFG        0x9C
+#define DMA_START      (1u << 0)
+#define DMA_STOP       (1u << 1)
+#define DMA_SETUP      ((6u << 12) | (1u << 8))
+#define DMA_ACTIVE     (1u << 0)
+#define DMA_CHECKSUMS  (1u << 1)
+#define INT_DESC_BAD   ((1u << 17) | (1u << 18) | (1u << 19))
+#define INT_DATA_END   (INT_XFER_COMPL | INT_DATTMO | INT_DATCRCERR | INT_DESC_BAD)
+#define GPD_READY      (1u << 0)
+#define GPD_HAS_BD     (1u << 1)
+#define BD_LAST        (1u << 0)
+#define DESC_SIZE      4096
+#define OFF_BD         64
+#define MAX_BD         ((DESC_SIZE - OFF_BD) / 16)
+#define SD_EDMA        (-5)
+
+static VOID CacheOp(PDEVEXT x, PVOID va, ULONG n, BOOLEAN inval)
+{
+    ULONG64 p = (ULONG64)(ULONG_PTR)va & ~(ULONG64)(x->Line - 1), e = (ULONG64)(ULONG_PTR)va + n;
+    for (; p < e; p += x->Line) {
+        if (inval) __sys(0x1bf1, (__int64)p);
+        else       __sys(0x1bd1, (__int64)p);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+static VOID CacheInfo(PDEVEXT x)
+{
+    ULONG64 ctr = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 3, 0, 0, 1));
+    x->Line    = 4u << ((ctr >> 16) & 15);
+    x->Granule = 4u << ((ctr >> 24) & 15);
+    if (x->Granule < 64 || x->Granule > 2048) x->Granule = 2048;
+    if (x->Granule < x->Line) x->Granule = x->Line;
+}
+
+static VOID DescSeal(volatile ULONG *d, ULONG flags, ULONG64 next, ULONG64 ptr, ULONG len)
+{
+    ULONG w[4], i, sum = 0;
+    w[0] = flags | ((ULONG)(next >> 32) & 15) << 24 | ((ULONG)(ptr >> 32) & 15) << 28;
+    w[1] = (ULONG)next; w[2] = (ULONG)ptr; w[3] = len;
+    for (i = 0; i < 16; i++) sum += ((UCHAR *)w)[i];
+    w[0] |= ((0xFF - sum) & 0xFF) << 8;
+    d[1] = w[1]; d[2] = w[2]; d[3] = w[3]; d[0] = w[0];
+}
+
+static BOOLEAN DescBuild(PDEVEXT x, PSTOR_SCATTER_GATHER_LIST sg, ULONG off, ULONG len, ULONG mask)
+{
+    volatile ULONG *bd = x->Desc + OFF_BD / 4;
+    ULONG i, n = 0;
+    for (i = 0; i < sg->NumberOfElements && len; i++) {
+        ULONG64 pa = (ULONG64)sg->List[i].PhysicalAddress.QuadPart;
+        ULONG   have = sg->List[i].Length;
+        if (off >= have) { off -= have; continue; }
+        pa += off; have -= off; off = 0;
+        if (have > len) have = len;
+        if (n == MAX_BD || ((pa | have) & mask) || (pa >> 36)) return FALSE;
+        len -= have;
+        DescSeal(bd + 4 * n, len ? 0 : BD_LAST, len ? x->DescPa + OFF_BD + 16 * (n + 1) : 0, pa, have);
+        n++;
+    }
+    if (len || !n) return FALSE;
+    for (i = 8; i < OFF_BD / 4; i++) x->Desc[i] = 0;
+    DescSeal(x->Desc, GPD_READY | GPD_HAS_BD, x->DescPa + 32, x->DescPa + OFF_BD, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    return TRUE;
+}
+
+static BOOLEAN DmaIdle(VOID) { return !(SdR(DMA_CTRL) & DMA_STOP) && !(SdR(DMA_CFG) & DMA_ACTIVE); }
+
+static INT32 DmaXfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, PSTOR_SCATTER_GATHER_LIST sg, ULONG off, BOOLEAN write)
+{
+    ULONG  len = count * 512, mask = write ? 3 : x->Granule - 1;
+    UINT32 r, got, op = write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17);
+    UINT32 raw = (count > 1 ? RAW_READN : RAW_READ1) | (write ? (1u << 13) : 0);
+    INT32  st;
+    BOOLEAN idle;
+    LARGE_INTEGER limit;
+
+    if (!x->DmaMode || !sg || (((ULONG_PTR)buf | len) & mask) || !DescBuild(x, sg, off, len, mask)) return SD_EDMA;
+    CacheOp(x, buf, len, (BOOLEAN)!write);
+    SdW(MSDC_INTEN, 0);
+    SdClr(MSDC_CFG, CFG_PIO);
+    SdW(SDC_BLK_NUM, count);
+    st = SdCmd(op, mSd.HighCapacity ? (UINT32)lba : (UINT32)(lba * 512), RSP_R1, raw, &r);
+    if (st != SD_OK) {
+        Log("sdcard: dma: CMD%u %llx+%u: %d\n", op, lba, count, st);
+        SdResetHw();
+        return SD_EDMA;
+    }
+    SdSet(DMA_CFG, DMA_CHECKSUMS);
+    SdW(DMA_CTRL, DMA_SETUP);
+    SdField(DMA_SA_H4, 0xFu, (UINT32)(x->DescPa >> 32) & 15);
+    SdW(DMA_SA, (UINT32)x->DescPa);
+    x->DataInt = 0;
+    KeClearEvent(&x->DataEvent);
+    __dsb(_ARM64_BARRIER_SY);
+    SdW(MSDC_INTEN, INT_DATA_END);
+    SdW(DMA_CTRL, DMA_SETUP | DMA_START);
+    limit.QuadPart = -20000000;
+    KeWaitForSingleObject(&x->DataEvent, 0, 0, FALSE, &limit);
+    SdW(MSDC_INTEN, 0);
+    got = (UINT32)x->DataInt;
+    if (!got) Log("sdcard: dma: no interrupt, INT %08x\n", SdR(MSDC_INT));
+    SdW(DMA_CTRL, DMA_SETUP | DMA_STOP);
+    idle = WaitUntil(DmaIdle, 20000);
+    if (count > 1) SdCmd(12, 0, RSP_R1B, 1u << 14, &r);
+    if (write && !WaitUntil(SdDat0High, 1000000)) idle = FALSE;
+    if (!write) CacheOp(x, buf, len, TRUE);
+    if (!idle || (got & INT_DATA_END) != INT_XFER_COMPL) {
+        Log("sdcard: dma: CMD%u %llx+%u failed: INT %08x, idle %u, CFG %08x\n", op, lba, count, got, idle, SdR(DMA_CFG));
+        SdResetHw();
+        return SD_EDMA;
+    }
+    return SD_OK;
+}
+
+static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off, BOOLEAN write)
+{
+    INT32 st = SD_OK;
+    ULONG n;
+    if (x->DmaMode && x->Sg) {
+        ULONG before = x->DmaBad;
+        ULONG tries;
+        for (tries = 0; tries < 2; tries++) {
+            if (!DescBuild(x, x->Sg, off, count * 512, write ? 3 : x->Granule - 1)) break;
+            st = DmaXfer(x, lba, count, buf, x->Sg, off, write);
+            if (st == SD_OK) { x->DmaBad = 0; if (g_Log) CNT(4)++; return SD_OK; }
+        }
+        if (tries && (x->DmaBad = before + 1) >= 4) {
+            x->DmaMode = 0;
+            Log("sdcard: dma off after repeated failures\n");
+        }
+    }
+    if (g_Log) CNT(5)++;
+    for (; count; count -= n, lba += n, buf += n * 512) {
+        n = count > 128 ? 128 : count;
+        st = SdXfer(lba, n, (UINT32 *)buf, write);
+        if (st != SD_OK) st = SdXfer(lba, n, (UINT32 *)buf, write);
+        if (st != SD_OK) return st;
+    }
+    return SD_OK;
+}
+
+#define TEST_BLOCKS 128
+static VOID SelfTest(PDEVEXT x)
+{
+    PUCHAR  mem = NULL, a, b;
+    ULONG   round, i, bad = 0, used = 0;
+    __declspec(align(16)) UCHAR list[sizeof(STOR_SCATTER_GATHER_LIST) + (TEST_BLOCKS / 8) * sizeof(STOR_SCATTER_GATHER_ELEMENT)];
+    PSTOR_SCATTER_GATHER_LIST sg = (PSTOR_SCATTER_GATHER_LIST)list;
+
+    if (!x->Desc || !x->Ready) { x->DmaMode = 0; return; }
+    if (StorPortAllocatePool(x, (2 * TEST_BLOCKS / 8 + 1) * 4096, 'dSwM', (PVOID *)&mem) != STOR_STATUS_SUCCESS || !mem) {
+        x->DmaMode = 0;
+        return;
+    }
+    a = (PUCHAR)(((ULONG_PTR)mem + 4095) & ~(ULONG_PTR)4095);
+    b = a + TEST_BLOCKS * 512;
+    sg->NumberOfElements = TEST_BLOCKS / 8;
+    for (i = 0; i < TEST_BLOCKS / 8; i++) {
+        sg->List[i].PhysicalAddress = MmGetPhysicalAddress(b + i * 4096);
+        sg->List[i].Length = 4096;
+    }
+    x->DmaMode = 1;
+    for (round = 0; round < 6 && !bad; round++) {
+        ULONG64 lba = round < 3 ? round * TEST_BLOCKS : mSd.Blocks / 7 * round;
+        if (SdXfer(lba, TEST_BLOCKS, (UINT32 *)a, FALSE) != SD_OK) { bad = 1; break; }
+        memset(b, 0x5A + round, TEST_BLOCKS * 512);
+        if (DmaXfer(x, lba, TEST_BLOCKS, b, sg, 0, FALSE) != SD_OK) { bad = 2; break; }
+        for (i = 0; i < TEST_BLOCKS * 64; i++) {
+            if (((PULONG64)a)[i] != ((PULONG64)b)[i]) { bad = 3; break; }
+            if (((PULONG64)a)[i]) used++;
+        }
+    }
+    StorPortFreePool(x, mem);
+    if (bad || !used) x->DmaMode = 0;
+    Log("sdcard: dma self test %s (reason %u, round %u, %u words with data)\n", x->DmaMode ? "ok" : "FAILED, off", bad, round, used);
+}
 
 static VOID PutBe32(UCHAR *p, ULONG v) { p[0] = (UCHAR)(v >> 24); p[1] = (UCHAR)(v >> 16); p[2] = (UCHAR)(v >> 8); p[3] = (UCHAR)v; }
 static ULONG Be32(const UCHAR *p) { return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3]; }
@@ -235,24 +469,9 @@ static VOID XferWork(PVOID DeviceExtension, PVOID Context, PVOID Worker)
 {
     PDEVEXT             x   = (PDEVEXT)DeviceExtension;
     PSCSI_REQUEST_BLOCK srb = (PSCSI_REQUEST_BLOCK)Context;
-    PUCHAR              buf = (PUCHAR)srb->DataBuffer;
-    ULONG64             lba = x->Lba;
-    ULONG               left = x->Count;
-    INT32               st = SD_OK;
+    INT32               st = Transfer(x, x->Lba, x->Count, (PUCHAR)srb->DataBuffer, 0, x->Write);
     UNREFERENCED_PARAMETER(Worker);
 
-    while (left != 0) {
-        ULONG n = left > 128 ? 128 : left;
-        st = SdXfer(lba, n, (UINT32 *)buf, x->Write);
-        if (st != SD_OK) {
-            Log("sdcard: %s %llx+%u: %d, retrying\n", x->Write ? "write" : "read", lba, n, st);
-            st = SdXfer(lba, n, (UINT32 *)buf, x->Write);
-            if (st != SD_OK) break;
-        }
-        lba  += n;
-        buf  += n * 512;
-        left -= n;
-    }
     if (g_Log) {
         CNT(0)++;
         if (st != SD_OK) CNT(2)++;
@@ -289,6 +508,7 @@ static BOOLEAN StartXfer(PDEVEXT x, PSCSI_REQUEST_BLOCK srb, ULONG64 lba, ULONG 
         return FALSE;
     }
     x->Pending = srb;
+    x->Sg      = StorPortGetScatterGatherList(x, srb);
     x->Lba     = lba;
     x->Count   = cnt;
     x->Write   = write;
@@ -389,10 +609,22 @@ static BOOLEAN HwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK srb)
     return TRUE;
 }
 
+static VOID DataDpc(PSTOR_DPC Dpc, PVOID DeviceExtension, PVOID A, PVOID B)
+{
+    UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(A); UNREFERENCED_PARAMETER(B);
+    KeSetEvent(&((PDEVEXT)DeviceExtension)->DataEvent, 0, FALSE);
+}
+
 static BOOLEAN HwInterrupt(PVOID DeviceExtension)
 {
-    UNREFERENCED_PARAMETER(DeviceExtension);
-    return FALSE;
+    PDEVEXT x = (PDEVEXT)DeviceExtension;
+    ULONG   s = SdR(MSDC_INT) & SdR(MSDC_INTEN);
+    if (!s) return FALSE;
+    SdW(MSDC_INT, s);
+    SdW(MSDC_INTEN, 0);
+    x->DataInt = (LONG)s;
+    StorPortIssueDpc(x, &x->DataDpc, NULL, NULL);
+    return TRUE;
 }
 
 static BOOLEAN HwPassiveInit(PVOID DeviceExtension)
@@ -401,12 +633,14 @@ static BOOLEAN HwPassiveInit(PVOID DeviceExtension)
     INT32   st;
     if (StorPortInitializeWorker(x, &x->Worker[0]) != STOR_STATUS_SUCCESS) x->Worker[0] = NULL;
     if (StorPortInitializeWorker(x, &x->Worker[1]) != STOR_STATUS_SUCCESS) x->Worker[1] = NULL;
+    if (!g_Timer) g_Timer = ExAllocateTimer(TimerFired, &g_TimerEvent, MW_TIMER_HIGH_RESOLUTION);
     st = SdInit(FALSE);
     if (st != SD_OK) {
         Log("sdcard: init %d, once more\n", st);
         st = SdInit(FALSE);
     }
     x->Ready = (st == SD_OK);
+    SelfTest(x);
     Log("sdcard: ready %u, %llx blocks, workers %u %u\n", x->Ready, mSd.Blocks, x->Worker[0] != NULL, x->Worker[1] != NULL);
     StorPortNotification(BusChangeDetected, x, 0);
     return TRUE;
@@ -438,6 +672,11 @@ static ULONG HwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInfo
     }
     x->Ready = FALSE;
     x->Pending = NULL;
+    x->Sg = NULL;
+    x->DmaMode = x->DmaBad = 0;
+    CacheInfo(x);
+    KeInitializeEvent(&x->DataEvent, 1, FALSE);
+    KeInitializeEvent(&g_TimerEvent, 1, FALSE);
 
     ConfigInfo->MaximumTransferLength       = MAX_XFER;
     ConfigInfo->NumberOfPhysicalBreaks      = MAX_XFER / 4096 + 1;
@@ -453,11 +692,20 @@ static ULONG HwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInfo
     ConfigInfo->MapBuffers                  = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     ConfigInfo->SynchronizationModel        = StorSynchronizeFullDuplex;
     ConfigInfo->InitiatorBusId[0]           = 1;
+
+    x->Desc = (PULONG)StorPortGetUncachedExtension(x, ConfigInfo, DESC_SIZE);
+    if (x->Desc) {
+        ULONG len = 0;
+        x->DescPa = (ULONG64)StorPortGetPhysicalAddress(x, NULL, x->Desc, &len).QuadPart;
+        if (len < DESC_SIZE || (x->DescPa >> 36)) x->Desc = NULL;
+        Log("sdcard: descriptors at %llx, %u bytes, cache line %u, granule %u\n", x->DescPa, len, x->Line, x->Granule);
+    }
     return SP_RETURN_FOUND;
 }
 
 static BOOLEAN HwInitialize(PVOID DeviceExtension)
 {
+    StorPortInitializeDpc(DeviceExtension, &((PDEVEXT)DeviceExtension)->DataDpc, DataDpc);
     return StorPortEnablePassiveInitialization(DeviceExtension, HwPassiveInit);
 }
 

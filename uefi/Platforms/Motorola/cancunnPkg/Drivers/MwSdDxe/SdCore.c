@@ -297,6 +297,25 @@ SdInitHost (VOID)
   SdSet (MSDC_CFG, CFG_PIO);
 }
 
+STATIC BOOLEAN SdNotBusy (VOID)  { return (SdR (SDC_STS) & STS_SDCBUSY) == 0; }
+STATIC BOOLEAN SdDat0High (VOID) { return (SdR (MSDC_PS) & (1u << 16)) != 0; }
+
+#ifndef SD_WAIT_UNTIL
+#define SD_WAIT_UNTIL(Fn, Us)  SdPoll ((Fn), (Us))
+STATIC
+BOOLEAN
+SdPoll (BOOLEAN (*Fn)(VOID), UINT32 Us)
+{
+  for (UINT32 i = 0; i < Us; i++) {
+    if (Fn ()) {
+      return TRUE;
+    }
+    SD_STALL (1);
+  }
+  return FALSE;
+}
+#endif
+
 STATIC
 INT32
 SdCmd (UINT32 Op, UINT32 Arg, UINT32 Rsp, UINT32 Extra, UINT32 *Resp)
@@ -339,7 +358,7 @@ SdCmd (UINT32 Op, UINT32 Arg, UINT32 Rsp, UINT32 Extra, UINT32 *Resp)
       Resp[0] = SdR (SDC_RESP0);
     }
   }
-  if (Rsp == RSP_R1B && !SdWaitClear (SDC_STS, STS_SDCBUSY, 1000000)) {
+  if (Rsp == RSP_R1B && !SD_WAIT_UNTIL (SdNotBusy, 1000000)) {
     return SD_ETIMEOUT;
   }
   return SD_OK;
@@ -531,19 +550,6 @@ SdPioOut (CONST UINT32 *Buf, UINT32 Words)
 }
 
 STATIC
-BOOLEAN
-SdWaitDat0 (UINT32 Us)
-{
-  for (UINT32 i = 0; i < Us; i++) {
-    if (SdR (MSDC_PS) & (1u << 16)) {
-      return TRUE;
-    }
-    SD_STALL (1);
-  }
-  return FALSE;
-}
-
-STATIC
 INT32
 SdXfer (UINT64 Lba, UINT32 Count, UINT32 *Buf, BOOLEAN Write)
 {
@@ -566,7 +572,7 @@ SdXfer (UINT64 Lba, UINT32 Count, UINT32 *Buf, BOOLEAN Write)
   if (Count > 1) {
     SdCmd (12, 0, RSP_R1B, 1u << 14, &R);
   }
-  BOOLEAN Idle = !Write || SdWaitDat0 (1000000);
+  BOOLEAN Idle = !Write || SD_WAIT_UNTIL (SdDat0High, 1000000);
   if (Left != 0 || (Int & (INT_DATTMO | INT_DATCRCERR)) || (Int & INT_XFER_COMPL) == 0 || !Idle) {
     SD_LOG (("sdcard: %u %u+%u failed: %u words left, INT %08x, card idle %u\n", Op, (UINT32)Lba, Count, Left, Int,
       (UINT32)Idle));
