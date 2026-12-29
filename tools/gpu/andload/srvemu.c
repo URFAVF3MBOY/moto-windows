@@ -605,6 +605,33 @@ static int hold_first(void *bh, const unsigned char *cmd, uint32_t size, uint32_
 }
 #endif
 
+#if defined(_WIN32) && defined(_M_ARM64)
+static void stack_show(const char *what, unsigned long long n)
+{
+    ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
+    uintptr_t *w = (uintptr_t *)_AddressOfReturnAddress();
+    fprintf(stderr, "srvemu: %s %llu stack scan:", what, n);
+    for (int k = 0; (uintptr_t)(w + 1) <= hi && k < 160; w++) {
+        uintptr_t off; const char *m = elf_where(*w, &off);
+        MEMORY_BASIC_INFORMATION mi; char f[MAX_PATH];
+        if (!m && *w > 0x10000 && !(*w & 3) && VirtualQuery((void *)*w, &mi, sizeof(mi)) && mi.Type == MEM_IMAGE &&
+            (mi.Protect & 0xf0) && GetModuleFileNameA((HMODULE)mi.AllocationBase, f, sizeof(f))) {
+            const char *q = strrchr(f, '\\');
+            m = q ? q + 1 : f; off = *w - (uintptr_t)mi.AllocationBase;
+        }
+        if (m) { fprintf(stderr, " %s+0x%llx", m, (unsigned long long)off); k++; }
+    }
+    fprintf(stderr, "\n");
+}
+void srvemu_malloc_seen(size_t n)
+{
+    static size_t lo = 1, hi; static LONG seen, shown;
+    if (lo == 1) { const char *e = getenv("SRVEMU_MALLOC"); char *c = NULL; hi = 0; if (e) { size_t l = strtoull(e, &c, 16); hi = *c ? strtoull(c + 1, NULL, 16) : ~(size_t)0; lo = l; } else lo = ~(size_t)0; }
+    if (n < lo || n > hi || InterlockedIncrement(&seen) % 16 || InterlockedIncrement(&shown) > 12) return;
+    stack_show("malloc", n);
+}
+#endif
+
 static void dispatch(uint32_t b, uint32_t fn, unsigned char *in, uint32_t insz, unsigned char *out, uint32_t outsz)
 {
     memset(out, 0, outsz);
@@ -691,21 +718,7 @@ static void dispatch(uint32_t b, uint32_t fn, unsigned char *in, uint32_t insz, 
             const uint64_t want = strtoull(st, NULL, 16);
             const int hit = want < 0x1000 || (want == IN(uint64_t, 8) && ++seen > 12);
             if (hit && shown++ < 6) {
-                ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
-                uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
-                fprintf(stderr, "srvemu: XRESERVE %u stack scan:", shown);
-                int k = 0;
-                for (uintptr_t *w = (uintptr_t *)sp; (uintptr_t)(w + 1) <= hi && k < 160; w++) {
-                    uintptr_t off; const char *m = elf_where(*w, &off);
-                    MEMORY_BASIC_INFORMATION mi; char n[MAX_PATH];
-                    if (!m && *w > 0x10000 && !(*w & 3) && VirtualQuery((void *)*w, &mi, sizeof(mi)) && mi.Type == MEM_IMAGE &&
-                        (mi.Protect & 0xf0) && GetModuleFileNameA((HMODULE)mi.AllocationBase, n, sizeof(n))) {
-                        const char *q = strrchr(n, '\\');
-                        m = q ? q + 1 : n; off = *w - (uintptr_t)mi.AllocationBase;
-                    }
-                    if (m) { fprintf(stderr, " %s+0x%llx", m, (unsigned long long)off); k++; }
-                }
-                fprintf(stderr, "\n");
+                stack_show("XRESERVE", shown);
             }
         }
 #endif

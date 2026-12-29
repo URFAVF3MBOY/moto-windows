@@ -205,6 +205,13 @@ int andl_mtklog(int, const char *, ...);
 static void *g_stderr_var, *g_stdout_var, *g_stdin_var;
 
 #define F(n, f) { #n, (void *)(f) }
+#if defined(_WIN32) && defined(_M_ARM64)
+void srvemu_malloc_seen(size_t n);
+#else
+#define srvemu_malloc_seen(n) ((void)0)
+#endif
+static void *s_malloc(size_t n) { srvemu_malloc_seen(n); return malloc(n); }
+static void *s_calloc(size_t c, size_t n) { srvemu_malloc_seen(c * n); return calloc(c, n); }
 static const struct { const char *name; void *fn; } g_shim[] = {
     { "stderr", &g_stderr_var }, { "stdout", &g_stdout_var }, { "stdin", &g_stdin_var },
     F(fopen, fopen), F(fclose, fclose), F(fread, fread), F(fwrite, fwrite), F(fflush, fflush), F(fgets, fgets),
@@ -214,7 +221,7 @@ static const struct { const char *name; void *fn; } g_shim[] = {
     F(vprintf, shim_vprintf), F(vfprintf, shim_vfprintf_va), F(vsprintf, shim_vsprintf), F(vsnprintf, shim_vsnprintf),
     F(__vsnprintf_chk, shim_vsnprintf_chk), F(__vsprintf_chk, shim_vsprintf_chk),
     F(__android_log_print, andl_android_log_print), F(MTKLogPrintf, andl_mtklog),
-    F(malloc, malloc), F(calloc, calloc), F(realloc, realloc), F(free, free),
+    F(malloc, s_malloc), F(calloc, s_calloc), F(realloc, realloc), F(free, free),
     F(memcpy, memcpy), F(memmove, memmove), F(memset, memset), F(memcmp, memcmp), F(memchr, memchr),
     F(strlen, strlen), F(strnlen, strnlen), F(strcmp, strcmp), F(strncmp, strncmp), F(strcpy, strcpy),
     F(strncpy, strncpy), F(strcat, strcat), F(strchr, strchr), F(strrchr, strrchr), F(strstr, strstr),

@@ -48,7 +48,9 @@ gMemoryDescriptor[] = {
   {"Modem 3",            0xEB880000, 0x01A80000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
   {"DFD MCU Dump",       0xFD000000, 0x00280000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
   {"Display Reserved",   0xFE0D0000, 0x01F2F000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
-  {"WinPE RamDisk",      0x200000000,0x3FE00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
+  {"MW Markers",         0x200000000,0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
+  {"MW Firmware Logs",   0x230000000,0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
+  {"MW Touch Logs",      0x23C000000,0x03E00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
   {"CMDQ Reserved",      0x23FE00000,0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
   {"DRAMC RK1",          0x23FFFF000,0x00001000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
 

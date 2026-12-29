@@ -104,7 +104,7 @@ MwRamDiskEntry (
 
   MwOvlDisableAlpha ();
 
-  Status = LocateMemoryRegionByName ("WinPE RamDisk", &Region);
+  Status = LocateMemoryRegionByName ("MW Markers", &Region);
   if (EFI_ERROR (Status)) {
     return EFI_SUCCESS;
   }

@@ -83,6 +83,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_EnumerateInstanceExtensionProperties(con
     return r;
 }
 
+static int push_mode(void);
 static VKAPI_ATTR VkResult VKAPI_CALL w_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *count, VkExtensionProperties *p)
 {
     static const char *dev_ext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME };
@@ -90,6 +91,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_EnumerateDeviceExtensionProperties(VkPhy
     v_vkEnumerateDeviceExtensionProperties(pd, layer, &n, NULL);
     VkExtensionProperties *b = calloc(n ? n : 1, sizeof(*b));
     v_vkEnumerateDeviceExtensionProperties(pd, layer, &n, b);
+    if (push_mode() == 2)
+        for (uint32_t i = 0; i < n; i++) if (!strcmp(b[i].extensionName, "VK_KHR_push_descriptor")) { b[i] = b[--n]; break; }
     VkResult r = add_ext(p, count, b, n, dev_ext, 2);
     static int logged;
     if (!logged && p) {
@@ -1007,6 +1010,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL s_View(VkDevice d, const VkImageViewCreate
     return si_View(d, &c, a, v);
 }
 
+static int push_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("PVR_VK_PUSH"); m = e ? atoi(e) : 2; }
+    return m;
+}
+static PFN_vkResetCommandPool h_RCP;
+static VKAPI_ATTR VkResult VKAPI_CALL h_ResetCommandPool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f)
+{
+    return h_RCP(d, p, f | VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+}
+
 typedef struct { uint64_t h; int kind; VkImageCreateInfo ci; uint64_t size; unsigned type; } live_rec;
 static live_rec g_live[8192];
 static SRWLOCK g_livelock = SRWLOCK_INIT;
@@ -1086,6 +1101,7 @@ static PFN_vkVoidFunction host_fn(VkDevice dev, const char *n)
     static int on = -1;
     if (on < 0) on = getenv("PVR_VK_LIVE") != NULL;
     PFN_vkVoidFunction f = host_fn2(dev, n);
+    if (push_mode() == 1 && !strcmp(n, "vkResetCommandPool")) { h_RCP = (PFN_vkResetCommandPool)(f ? f : g_vgdpa(dev, n)); return (PFN_vkVoidFunction)h_ResetCommandPool; }
 #define LV(name, var, fn) if (on && !strcmp(n, name)) { *(void **)&var = (void *)(f ? f : g_vgdpa(dev, n)); return (PFN_vkVoidFunction)fn; }
     LV("vkCreateImage", lv_CI, live_CreateImage) LV("vkDestroyImage", lv_DI, live_DestroyImage)
     LV("vkAllocateMemory", lv_AM, live_AllocateMemory) LV("vkFreeMemory", lv_FM, live_FreeMemory)
