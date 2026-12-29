@@ -116,8 +116,12 @@ typedef struct { ULONG NumberOfModules; MW_MODULE Modules[1]; } MW_MODULES;
 extern "C" NTSTATUS NTAPI ZwQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
 extern "C" NTSYSAPI USHORT NTAPI RtlCaptureStackBackTrace(ULONG, ULONG, PVOID *, PULONG);
 
+extern "C" void *_AddressOfReturnAddress(void);
+#pragma intrinsic(_AddressOfReturnAddress)
+
 static KBUGCHECK_CALLBACK_RECORD g_BugRec;
 static ULONG_PTR *g_BugData;
+static struct { ULONG_PTR Base; ULONG Size; char Name[16]; } g_Mod[8];
 
 static VOID MwBugCheck(PVOID Buffer, ULONG Length)
 {
@@ -142,6 +146,21 @@ static VOID MwBugCheck(PVOID Buffer, ULONG Length)
     }
     n = RtlCaptureStackBackTrace(0, 40, frames, NULL);
     for (i = 0; i < n; i++) MwLog("MwGpuKmd:   frame %u %p\n", i, frames[i]);
+    {
+        ULONG_PTR lo, hi;
+        IoGetStackLimits(&lo, &hi);
+        n = 0;
+        for (ULONG_PTR a = (ULONG_PTR)_AddressOfReturnAddress() & ~(ULONG_PTR)7; a >= lo && a + 8 <= hi && n < 220; a += 8) {
+            if (!MmIsAddressValid((PVOID)a)) break;
+            ULONG_PTR v = *(ULONG_PTR *)a;
+            for (int k = 0; k < 8; k++)
+                if (g_Mod[k].Base && v >= g_Mod[k].Base + 0x1000 && v < g_Mod[k].Base + g_Mod[k].Size && !(v & 3)) {
+                    MwLog("MwGpuKmd:   stack %p %s+%x\n", (PVOID)a, g_Mod[k].Name, (ULONG)(v - g_Mod[k].Base));
+                    n++;
+                    break;
+                }
+        }
+    }
 }
 
 extern "C" void MwLogModules(void)
@@ -152,11 +171,21 @@ extern "C" void MwLogModules(void)
     MW_MODULES *m = (MW_MODULES *)ExAllocatePool2(POOL_FLAG_PAGED, len, 'gLwM');
     if (!m) return;
     if (NT_SUCCESS(ZwQuerySystemInformation(11, m, len, &len))) {
+        ULONG g = 0;
         for (ULONG i = 0; i < m->NumberOfModules; i++) {
             const char *f = (const char *)m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName;
             if (!_stricmp(f, "dxgkrnl.sys") || !_stricmp(f, "dxgmms2.sys") || !_stricmp(f, "MwGpuKmd.sys") ||
                 !_stricmp(f, "ntoskrnl.exe") || !_stricmp(f, "win32kbase.sys") || !_stricmp(f, "cdd.dll"))
+            {
                 MwLog("MwGpuKmd: module %s at %p size %x\n", f, m->Modules[i].ImageBase, m->Modules[i].ImageSize);
+                if (g < 8) {
+                    g_Mod[g].Size = m->Modules[i].ImageSize;
+                    ULONG c = 0;
+                    for (; c < 15 && f[c]; c++) g_Mod[g].Name[c] = f[c];
+                    g_Mod[g].Name[c] = 0;
+                    g_Mod[g++].Base = (ULONG_PTR)m->Modules[i].ImageBase;
+                }
+            }
         }
     }
     ExFreePoolWithTag(m, 'gLwM');

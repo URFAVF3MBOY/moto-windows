@@ -417,6 +417,27 @@ ULONG MwHwMemType(VOID *Va)
     return (par & 1) ? 0x100 : (ULONG)(par >> 56);
 }
 
+static struct { ULONG Id, Job; ULONG64 Time; } g_Sent[512];
+static ULONG g_SentNext;
+static VOID SentNote(const GPU_JOBCTX *j)
+{
+    ULONG i = g_SentNext++ % ARRAY_SIZE(g_Sent);
+    g_Sent[i].Id = j->Ctx ? j->Ctx->ui32ServerCommonContextID : 0;
+    g_Sent[i].Job = j->SyncValue;
+    g_Sent[i].Time = KeQueryInterruptTime();
+}
+static VOID SentLog(ULONG Id)
+{
+    ULONG64 now = KeQueryInterruptTime();
+    ULONG i, n, next = g_SentNext;
+    for (i = 1, n = 0; i <= ARRAY_SIZE(g_Sent) && n < 4; i++) {
+        ULONG k = (next - i) % ARRAY_SIZE(g_Sent);
+        if (g_Sent[k].Id != Id || !g_Sent[k].Time) continue;
+        Log("MwGpuKmd:   context %u: job %u sent %llu ms ago\n", Id, g_Sent[k].Job, (now - g_Sent[k].Time) / 10000);
+        n++;
+    }
+}
+
 VOID MwHwDpc(VOID)
 {
     RGXFWIF_CCB_CTL *Ctl;
@@ -436,6 +457,7 @@ VOID MwHwDpc(VOID)
             Log("MwGpuKmd: firmware reset context %u (DM %u): reason %u, job %u, flags %x, PC %llx, fault address %llx\n",
                 r->ui32ServerCommonContextID, (ULONG)r->eDM, (ULONG)r->eResetReason, r->ui32ResetJobRef, r->ui32Flags,
                 r->ui64PCAddress, r->sFaultAddress.uiAddr);
+            SentLog(r->ui32ServerCommonContextID);
             if (r->ui32Flags & RGXFWIF_FWCCB_CMD_CONTEXT_RESET_FLAG_PF) {
                 InterlockedExchange64(&g_FaultVa, (LONG64)r->sFaultAddress.uiAddr);
                 InterlockedExchange64(&g_FaultPc, (LONG64)r->ui64PCAddress);
@@ -1212,6 +1234,7 @@ BOOLEAN MwHwKickUser(PVOID *pCtx, ULONG Type, PVOID MemCtx, const VOID *Static, 
                     Cmd, CmdSize, 0);
     *pSync = c->Job.Sync;
     if (pJob) *pJob = c->Job.SyncValue;
+    if (ok) SentNote(&c->Job);
     KccbUnlock();
     {
         static volatile LONG nCtx;
@@ -1706,6 +1729,7 @@ BOOLEAN MwHwKickRender(PVOID *pCtx, PVOID MemCtx, const VOID *Static, ULONG Stat
                        j->PrSize ? cmds + j->TaSize + j->D3Size : NULL, j->PrSize, 0);
     *pSync = c->R.D3.Sync;
     if (pJob) *pJob = c->R.D3.SyncValue;
+    if (ok) { SentNote(&c->R.D3); SentNote(&c->R.Ta); }
     KccbUnlock();
     return ok;
 }
