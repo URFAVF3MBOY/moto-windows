@@ -293,6 +293,7 @@ typedef struct { unsigned char *cpu; uint64_t size; uint32_t alloc, pq; volatile
 static host_reg g_hreg[MAXHOSTREG];
 static SRWLOCK g_hlock = SRWLOCK_INIT;
 
+static void pl(const char *f, ...);
 typedef struct { DWORD tid; uint64_t size; int n; host_reg r[MAXIMG]; } dx_capture;
 static dx_capture *g_cap;
 static SRWLOCK g_dxlock = SRWLOCK_INIT;
@@ -309,7 +310,9 @@ static DWORD WINAPI dx_thread(void *p)
             WaitForSingleObject(sc->work, INFINITE);
         }
         VkResult r = d_vkWaitForFences(sc->dev, 1, &sc->done[sc->shown % sc->count], VK_TRUE, 2000000000ull);
+        pl("drawn");
         HRESULT hr = r == VK_SUCCESS && !sc->bad ? IDXGISwapChain1_Present(sc->dsc, sc->interval, 0) : S_OK;
+        pl("shown");
         if (r != VK_SUCCESS || FAILED(hr)) {
             if (!InterlockedExchange(&sc->bad, 1)) fprintf(stderr, "pvr_vk: swapchain stopped: fence %d, present %08lx\n", r, (unsigned long)hr);
         } else if (hr == DXGI_STATUS_OCCLUDED) {
@@ -461,9 +464,11 @@ static VkResult dx_present(wsi_swapchain *sc, VkQueue q, const VkPresentInfoKHR 
     si.pWaitDstStageMask = stages;
     VkFence done = sc->done[sc->queued % sc->count];
     d_vkResetFences(sc->dev, 1, &done);
+    pl("present");
     q_enter(q);
     VkResult r = d_vkQueueSubmit(q, 1, &si, done);
     q_leave(q);
+    pl("present submitted");
     if (stages != few) free(stages);
     if (r != VK_SUCCESS) return r;
     InterlockedIncrement(&sc->queued);
@@ -505,6 +510,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(VkDevice dev, const V
     sc->format = ci->imageFormat;
     sc->w = ci->imageExtent.width; sc->h = ci->imageExtent.height;
     d_vkGetDeviceQueue(dev, 0, 0, &sc->queue);
+    sc->interval = ci->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? 0 : 1;
     static int copy = -1;
     if (copy < 0) copy = getenv("MW_WSI_COPY") != NULL;
     if (!copy && dx_open(sc, ci)) { *out = (VkSwapchainKHR)(uintptr_t)sc; return VK_SUCCESS; }
@@ -570,7 +576,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_AcquireNextImageKHR(VkDevice dev, VkSwap
     client_size(sc->hwnd, &w, &h);
     if (sc->work) {
         if (sc->bad) return VK_ERROR_OUT_OF_DATE_KHR;
+        pl("acquire, %ld waiting", sc->queued - sc->shown);
         dx_acquire(sc);
+        pl("acquired");
     }
     *idx = sc->next;
     sc->next = (sc->next + 1) % sc->count;
@@ -603,6 +611,14 @@ static void blit(wsi_swapchain *sc)
     client_size(sc->hwnd, &w, &h);
     StretchDIBits(dc, 0, 0, (int)w, (int)h, 0, 0, (int)sc->w, (int)sc->h, sc->bufcpu, &bi, DIB_RGB_COLORS, SRCCOPY);
     ReleaseDC(sc->hwnd, dc);
+}
+
+static void next_refresh(void)
+{
+    static HRESULT (WINAPI *flush)(void);
+    static int looked;
+    if (!looked) { HMODULE m = LoadLibraryA("dwmapi.dll"); flush = m ? (HRESULT (WINAPI *)(void))GetProcAddress(m, "DwmFlush") : NULL; looked = 1; }
+    if (flush) flush();
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
@@ -660,6 +676,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPrese
         free(stages);
         if (r2 == VK_SUCCESS) r2 = d_vkWaitForFences(sc->dev, 1, &sc->fence, VK_TRUE, 2000000000ull);
         if (r2 == VK_SUCCESS) blit(sc);
+        if (r2 == VK_SUCCESS && sc->interval) next_refresh();
         if (pi->pResults) pi->pResults[k] = r2;
         if (r2 != VK_SUCCESS) res = r2;
         uint32_t w, h;
