@@ -36,7 +36,7 @@ jobs:
           $c = $c.Replace('#include "softpipe/sp_public.h"', "#include `"softpipe/sp_public.h`"`n#include `"zink/zink_public.h`"")
           $c = $c.Replace("`r`n", "`n")
           $c = $c.Replace("   if (screen == NULL) {", "   int lost = 0;`n   if (screen == NULL && strcmp(driver, `"zink`") == 0)`n      screen = mw_zink_screen(winsys, &lost);`n   if (screen == NULL && !lost) {")
-          $c = $c.Replace("struct pipe_screen *`nd3d10_create_screen(", (Get-Content tools\gpu\umd\mesa\mw_lost.inc -Raw).Replace("`r`n", "`n") + "struct pipe_screen *`nd3d10_create_screen(")
+          $c = $c.Replace("struct pipe_screen *`nd3d10_create_screen(void)`n{", (Get-Content tools\gpu\umd\mesa\mw_lost.inc -Raw).Replace("`r`n", "`n") + "struct pipe_screen *`nd3d10_create_screen(void)`n{")
           if ([regex]::Matches($c, "mw_zink_screen\(").Count -ne 2 -or -not $c.Contains("&& !lost) {")) { throw "d3d10_gdi.c: mw_lost.inc not placed" }
           $c = $c.Replace('default_driver = "softpipe";', 'default_driver = "zink";')
           Set-Content $g $c
