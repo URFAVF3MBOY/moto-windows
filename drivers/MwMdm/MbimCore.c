@@ -241,7 +241,7 @@ static const AT_ENTRY mAt[MbimAtCount] = {
          "max_conns_time=0;wait_time=0;bearer_bitmask=2147352575;"
          "inactive_timer=0\"",
          "+EAPNSET", 5000},
-    [MbimAtMobileData] = {"AT+ECNCFG=1,0,,0", NULL, 5000},
+    [MbimAtMobileData] = {"AT+ECNCFG=1,1,1,0", NULL, 5000},
     [MbimAtImsConfirm] = {"AT+EIMSPDN= \"confirm\", 0, 0", NULL, 5000},
     [MbimAtRange] = {"AT+EIF=%1u, \"ipadd\", 2, \"%2s:%3s/64\", 0", NULL, 5000},
 };
@@ -3478,7 +3478,8 @@ static void AccessIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
   const uint32_t Number = 1U + 100U * AccessCount(C, Access->Apn, Index);
   AT_ARG Args[5];
   memset(Args, 0, sizeof(Args));
-  Args[0].S = Access->Apn;
+  Args[0].S = SameAccessPoint(Access->Apn, "VZWINTERNET") ? "VZWINTERNET"
+                                                         : Access->Apn;
   if (Id == MbimAtAccessName) {
     Args[1].U = Number;
     Args[2].S = Access->User;
