@@ -215,6 +215,7 @@ typedef struct _DEVEXT {
 #define DMA_READS      1
 #define DMA_WRITES     2
 #define DMA_VERIFY     4
+#define DMA_VERIFY_WRITES 8
 #define DMA_DEFAULT    0
 #define DMA_CUR        0x94
 #define SD_EDMA        (-5)
@@ -353,6 +354,50 @@ static INT32 Verify(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf)
     return SD_OK;
 }
 
+static INT32 ShadowRead(PDEVEXT x, ULONG64 lba, ULONG count)
+{
+    INT32 st = SD_OK;
+    ULONG i, n;
+    for (i = 0; i < count && st == SD_OK; i += n) {
+        n = count - i > 128 ? 128 : count - i;
+        st = SdXfer(lba + i, n, (UINT32 *)(x->Shadow + i * 512), FALSE);
+    }
+    return st;
+}
+
+static ULONG Differ(const UCHAR *a, const UCHAR *b, ULONG count, PULONG first, PULONG last)
+{
+    ULONG i, n = 0;
+    for (i = 0; i < count; i++) {
+        if (memcmp(a + i * 512, b + i * 512, 512) == 0) continue;
+        if (!n++) *first = i;
+        *last = i;
+    }
+    return n;
+}
+
+static INT32 VerifyWrite(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf)
+{
+    ULONG   wrong, later, i, first = 0, last = 0, a = 0, b = 0;
+    UINT32  cur = SdR(DMA_CUR), gpd = x->Desc[0], ps = SdR(MSDC_PS), r = 0;
+    if (!x->Shadow || count * 512 > MAX_XFER) return SD_EDMA;
+    SdCmd(13, mSd.Rca << 16, RSP_R1, 0, &r);
+    if (ShadowRead(x, lba, count) != SD_OK) return SD_EDMA;
+    if (g_Log) CNT(6)++;
+    wrong = Differ(buf, x->Shadow, count, &first, &last);
+    if (!wrong) return SD_OK;
+    for (i = 0; i < 20; i++) StorPortStallExecution(1000);
+    if (ShadowRead(x, lba, count) != SD_OK) return SD_EDMA;
+    later = Differ(buf, x->Shadow, count, &a, &b);
+    if (x->Reports++ < 60) {
+        Log("sdcard: WRONG WRITE %llx+%u: %u blocks, %u..%u, 20 ms later %u; card status %08x PS %08x int %08x cur %08x gpd %08x, "
+            "%u pieces, first %llx+%x, wanted %08x got %08x\n", lba, count, wrong, first, last, later, r, ps, (ULONG)x->DataInt, cur, gpd,
+            x->Sg->NumberOfElements, (ULONG64)x->Sg->List[0].PhysicalAddress.QuadPart, x->Sg->List[0].Length,
+            *(PULONG)(buf + first * 512), *(PULONG)(x->Shadow + first * 512));
+    }
+    return SD_EDMA;
+}
+
 static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off, BOOLEAN write)
 {
     INT32 st = SD_OK;
@@ -364,6 +409,7 @@ static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off
             if (!DescBuild(x, x->Sg, off, count * 512, write ? 3 : x->Granule - 1)) break;
             st = DmaXfer(x, lba, count, buf, x->Sg, off, write);
             if (st == SD_OK && !write && (x->DmaMode & DMA_VERIFY)) st = Verify(x, lba, count, buf);
+            if (st == SD_OK && write && (x->DmaMode & DMA_VERIFY_WRITES)) st = VerifyWrite(x, lba, count, buf);
             if (st == SD_OK) { x->DmaBad = 0; if (g_Log) CNT(4)++; return SD_OK; }
         }
         if (tries && (x->DmaBad = before + 1) >= 4) {
@@ -415,7 +461,7 @@ static VOID SelfTest(PDEVEXT x)
     }
     StorPortFreePool(x, mem);
     if (bad || !used) x->DmaMode = 0;
-    if ((mode & DMA_VERIFY) && StorPortAllocatePool(x, MAX_XFER, 'vSwM', (PVOID *)&x->Shadow) != STOR_STATUS_SUCCESS) x->Shadow = NULL;
+    if ((mode & (DMA_VERIFY | DMA_VERIFY_WRITES)) && StorPortAllocatePool(x, MAX_XFER, 'vSwM', (PVOID *)&x->Shadow) != STOR_STATUS_SUCCESS) x->Shadow = NULL;
     Log("sdcard: dma self test %s (reason %u, round %u, %u words with data)\n", x->DmaMode ? "ok" : "FAILED, off", bad, round, used);
 }
 
@@ -699,7 +745,7 @@ static VOID ReadMode(PDEVEXT x)
     x->DmaMode = DMA_DEFAULT;
     if (!p) return;
     n = sizeof(ULONG);
-    if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 7;
+    if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 15;
     StorPortFreeRegistryBuffer(x, p);
     Log("sdcard: dma mode %u\n", x->DmaMode);
 }
