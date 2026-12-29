@@ -185,6 +185,8 @@ typedef struct _DEVEXT {
     PULONG               Desc;
     ULONG64              DescPa;
     ULONG                DmaMode;
+    PUCHAR               Shadow;
+    ULONG                Reports;
     ULONG                DmaBad;
     ULONG                Line;
     ULONG                Granule;
@@ -210,6 +212,11 @@ typedef struct _DEVEXT {
 #define DESC_SIZE      4096
 #define OFF_BD         64
 #define MAX_BD         ((DESC_SIZE - OFF_BD) / 16)
+#define DMA_READS      1
+#define DMA_WRITES     2
+#define DMA_VERIFY     4
+#define DMA_DEFAULT    0
+#define DMA_CUR        0x94
 #define SD_EDMA        (-5)
 
 static VOID CacheOp(PDEVEXT x, PVOID va, ULONG n, BOOLEAN inval)
@@ -312,16 +319,51 @@ static INT32 DmaXfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, PSTOR_SCAT
     return SD_OK;
 }
 
+static INT32 Verify(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf)
+{
+    ULONG page, i, n, wrong = 0, first = 0, last = 0, still = 0, zero = 0, len = count * 512;
+    UINT32 cur = SdR(DMA_CUR), gpd = x->Desc[0], bdLast = 0;
+    INT32 st = SD_OK;
+    if (!x->Shadow || len > MAX_XFER) return SD_EDMA;
+    for (i = 0; i < count && st == SD_OK; i += n) {
+        n = count - i > 128 ? 128 : count - i;
+        st = SdXfer(lba + i, n, (UINT32 *)(x->Shadow + i * 512), FALSE);
+    }
+    if (st != SD_OK) return SD_EDMA;
+    for (page = 0; page < len; page += 4096) {
+        n = len - page < 4096 ? len - page : 4096;
+        if (memcmp(buf + page, x->Shadow + page, n) == 0) continue;
+        if (!wrong++) first = page / 4096;
+        last = page / 4096;
+        for (i = 0; i < n && buf[page + i] == 0; i++) {}
+        if (i == n) zero++;
+        CacheOp(x, buf + page, n, TRUE);
+        if (memcmp(buf + page, x->Shadow + page, n) != 0) still++;
+    }
+    if (g_Log) CNT(6)++;
+    if (!wrong) return SD_OK;
+    memcpy(buf, x->Shadow, len);
+    if (x->Reports++ < 60) {
+        PSTOR_SCATTER_GATHER_ELEMENT e = &x->Sg->List[0];
+        for (i = 0; i < x->Sg->NumberOfElements && i < MAX_BD; i++) bdLast = x->Desc[(OFF_BD / 4) + 4 * i];
+        Log("sdcard: WRONG %llx+%u: %u of %u pages, %u..%u, after another look %u, zero %u; int %08x cur %08x gpd %08x last bd %08x, "
+            "%u pieces, first %llx+%x, buffer %llx\n", lba, count, wrong, (len + 4095) / 4096, first, last, still, zero, (ULONG)x->DataInt,
+            cur, gpd, bdLast, x->Sg->NumberOfElements, (ULONG64)e->PhysicalAddress.QuadPart, e->Length, (ULONG64)(ULONG_PTR)buf);
+    }
+    return SD_OK;
+}
+
 static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off, BOOLEAN write)
 {
     INT32 st = SD_OK;
     ULONG n;
-    if (x->DmaMode && x->Sg) {
+    if ((x->DmaMode & (write ? DMA_WRITES : DMA_READS)) && x->Sg) {
         ULONG before = x->DmaBad;
         ULONG tries;
         for (tries = 0; tries < 2; tries++) {
             if (!DescBuild(x, x->Sg, off, count * 512, write ? 3 : x->Granule - 1)) break;
             st = DmaXfer(x, lba, count, buf, x->Sg, off, write);
+            if (st == SD_OK && !write && (x->DmaMode & DMA_VERIFY)) st = Verify(x, lba, count, buf);
             if (st == SD_OK) { x->DmaBad = 0; if (g_Log) CNT(4)++; return SD_OK; }
         }
         if (tries && (x->DmaBad = before + 1) >= 4) {
@@ -347,7 +389,9 @@ static VOID SelfTest(PDEVEXT x)
     __declspec(align(16)) UCHAR list[sizeof(STOR_SCATTER_GATHER_LIST) + (TEST_BLOCKS / 8) * sizeof(STOR_SCATTER_GATHER_ELEMENT)];
     PSTOR_SCATTER_GATHER_LIST sg = (PSTOR_SCATTER_GATHER_LIST)list;
 
-    if (!x->Desc || !x->Ready) { x->DmaMode = 0; return; }
+    ULONG   mode = x->DmaMode;
+
+    if (!mode || !x->Desc || !x->Ready) { x->DmaMode = 0; return; }
     if (StorPortAllocatePool(x, (2 * TEST_BLOCKS / 8 + 1) * 4096, 'dSwM', (PVOID *)&mem) != STOR_STATUS_SUCCESS || !mem) {
         x->DmaMode = 0;
         return;
@@ -359,7 +403,6 @@ static VOID SelfTest(PDEVEXT x)
         sg->List[i].PhysicalAddress = MmGetPhysicalAddress(b + i * 4096);
         sg->List[i].Length = 4096;
     }
-    x->DmaMode = 1;
     for (round = 0; round < 6 && !bad; round++) {
         ULONG64 lba = round < 3 ? round * TEST_BLOCKS : mSd.Blocks / 7 * round;
         if (SdXfer(lba, TEST_BLOCKS, (UINT32 *)a, FALSE) != SD_OK) { bad = 1; break; }
@@ -372,6 +415,7 @@ static VOID SelfTest(PDEVEXT x)
     }
     StorPortFreePool(x, mem);
     if (bad || !used) x->DmaMode = 0;
+    if ((mode & DMA_VERIFY) && StorPortAllocatePool(x, MAX_XFER, 'vSwM', (PVOID *)&x->Shadow) != STOR_STATUS_SUCCESS) x->Shadow = NULL;
     Log("sdcard: dma self test %s (reason %u, round %u, %u words with data)\n", x->DmaMode ? "ok" : "FAILED, off", bad, round, used);
 }
 
@@ -514,6 +558,8 @@ static BOOLEAN StartXfer(PDEVEXT x, PSCSI_REQUEST_BLOCK srb, ULONG64 lba, ULONG 
     x->Write   = write;
     w = x->Worker[x->NextWorker++ & 1];
     if (w == NULL || StorPortQueueWorkItem(x, XferWork, w, srb) != STOR_STATUS_SUCCESS) {
+        x->Sg = NULL;
+        if (g_Log) CNT(6) += 1ull << 32;
         XferWork(x, srb, NULL);
     }
     return TRUE;
@@ -646,6 +692,18 @@ static BOOLEAN HwPassiveInit(PVOID DeviceExtension)
     return TRUE;
 }
 
+static VOID ReadMode(PDEVEXT x)
+{
+    ULONG n = sizeof(ULONG);
+    PUCHAR p = StorPortAllocateRegistryBuffer(x, &n);
+    x->DmaMode = DMA_DEFAULT;
+    if (!p) return;
+    n = sizeof(ULONG);
+    if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 7;
+    StorPortFreeRegistryBuffer(x, p);
+    Log("sdcard: dma mode %u\n", x->DmaMode);
+}
+
 static ULONG HwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation, PCHAR ArgumentString,
                            PPORT_CONFIGURATION_INFORMATION ConfigInfo, PBOOLEAN Reserved3)
 {
@@ -673,7 +731,9 @@ static ULONG HwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInfo
     x->Ready = FALSE;
     x->Pending = NULL;
     x->Sg = NULL;
-    x->DmaMode = x->DmaBad = 0;
+    x->DmaBad = 0;
+    x->Shadow = NULL;
+    ReadMode(x);
     CacheInfo(x);
     KeInitializeEvent(&x->DataEvent, 1, FALSE);
     KeInitializeEvent(&g_TimerEvent, 1, FALSE);
