@@ -10,6 +10,7 @@ WANT = {
         "MwSd-arm64": (MANUAL / "MwSd", None),
         "MwWifiCx-arm64": (MANUAL / "MwWifiCx", None), "MwPep-arm64": (MANUAL / "MwPep", None),
         "MwAudio-arm64": (MANUAL / "MwAudio", None)},
+    "build-mdm.yml": {"MwMdm-arm64": (MANUAL / "MwMdm", None)},
     "build-gpukmd.yml": {"MwGpuKmd-arm64": (MANUAL / "MwGpuKmd", None)},
     "build-mesa-umd.yml": {
         "mesa-d3d10umd-arm64": (MANUAL / "MwGpuUmd", {"libgallium_d3d10.dll": "MwGpuUmdA.dll", "libgallium_wgl.dll": "MwGpuGlA.dll"}),

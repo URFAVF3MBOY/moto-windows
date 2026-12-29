@@ -97,6 +97,7 @@ jobs:
           iasl -p SSDT_Buttons.aml Buttons.asl
           iasl -p SSDT_Audio.aml Audio.asl
           iasl -p SSDT_Bluetooth.aml Bluetooth.asl
+          iasl -p SSDT_Modem.aml Modem.asl
           python3 "$GITHUB_WORKSPACE/tools/acpi/make_madt.py" ../../../Silicon/MediaTek/MT6768/APIC.UniCore.aml \
             ../../../Silicon/MediaTek/MT6768/FACP.aml APIC.aml FACP.aml
           ls -la *.aml

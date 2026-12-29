@@ -8,7 +8,7 @@ Driver packages (`.inf` + `.sys` + `.cat`) that `install-windows.bat` adds to th
 - `MwBattery`: battery level and charging.
 
 They are not in git. `python tools/update-drivers.py` fetches the newest builds from CI; run it again after a driver
-changes. It also fills `installer/drivers-manual` (Wi-Fi, SD card, GPU, CPU speed): the installer builds those in too, with
+changes. It also fills `installer/drivers-manual` (Wi-Fi, SD card, GPU, CPU speed, sound, mobile data): the installer builds those in too, with
 their files and settings (`setup/offline.ps1`), and its menu item 4 can take them out again.
 
 To add drivers to an installed Windows later (USB drive on with `winmsc.sh start`, WINMOTO = W:):

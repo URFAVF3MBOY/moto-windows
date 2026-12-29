@@ -23,10 +23,10 @@ function Get-Package {
 }
 
 if ($Rescue) {
-    foreach ($p in Get-Package) { if ($p.Name -in "MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio") { Invoke-Dism /Remove-Driver "/Driver:$($p.Inf)" | Out-Null; "out: $($p.Name)" } }
+    foreach ($p in Get-Package) { if ($p.Name -in "MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm") { Invoke-Dism /Remove-Driver "/Driver:$($p.Inf)" | Out-Null; "out: $($p.Name)" } }
     Use-Hive SYSTEM {
         param($h)
-        foreach ($s in "MwPep", "MwGpuKmd", "MwWifiCx", "wificxsampleclientkm", "MwSd", "MwAudio", "MwBt", "MwUsbIo", "mwusbd", "mwhost") {
+        foreach ($s in "MwPep", "MwGpuKmd", "MwWifiCx", "wificxsampleclientkm", "MwSd", "MwAudio", "MwBt", "MwMdm", "MwUsbIo", "mwusbd", "mwhost") {
             if (Test-Path "Registry::$h\ControlSet001\Services\$s") { Set-Dword "$h\ControlSet001\Services\$s" Start 4; "off: $s" }
         }
     }
@@ -34,7 +34,7 @@ if ($Rescue) {
 }
 
 $manual = "$root\drivers-manual"
-$have = @("MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwPep" | Where-Object { (Test-Path "$manual\$_\$_.sys") -and ($_ -eq "MwPep" -or (Test-Path "$manual\$_\$_.inf")) })
+$have = @("MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm", "MwPep" | Where-Object { (Test-Path "$manual\$_\$_.sys") -and ($_ -eq "MwPep" -or (Test-Path "$manual\$_\$_.inf")) })
 if ($have -contains "MwGpuKmd") {
     $gpu = @("MwGpuUmdA.dll", "MwGpuUmdX.dll", "MwGpuGlA.dll", "MwGpuGlX.dll" | ForEach-Object { "$manual\MwGpuUmd\$_" }) +
            ("MwGpuUmd.dll", "MwGpuGl.dll", "pvr_vk.dll", "pvr_vkx.dll" | ForEach-Object { "$root\files\$_" })
@@ -42,7 +42,7 @@ if ($have -contains "MwGpuKmd") {
     $miss = @($need | Where-Object { -not (Test-Path $_) })
     if ($miss) { "  GPU driver left out, missing: $($miss -join ', ')"; $have = @($have | Where-Object { $_ -ne "MwGpuKmd" }) }
 }
-"MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwPep" | Where-Object { $have -notcontains $_ } | ForEach-Object { "  not here, left out: $_" }
+"MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm", "MwPep" | Where-Object { $have -notcontains $_ } | ForEach-Object { "  not here, left out: $_" }
 
 function Copy-FromPhone($file, $out) {
     $t = "/data/local/tmp/mw/pull.tmp"
@@ -59,6 +59,10 @@ if ($have -contains "MwAudio") {
         & "$here\ampfile.ps1" -Acf $acf -Out "$sys\drivers\MwAudio.bin"
     } catch { "  sound left out: $_"; $have = @($have | Where-Object { $_ -ne "MwAudio" }) }
     finally { Remove-Item $acf -ErrorAction SilentlyContinue }
+}
+if ($have -contains "MwMdm") {
+    try { & "$here\modem.ps1" -Win $W -Adb $Adb }
+    catch { "  mobile data left out: $_"; $have = @($have | Where-Object { $_ -ne "MwMdm" }) }
 }
 if ($have -contains "MwGpuKmd") {
     New-Item -ItemType Directory -Force "$sys\pvr" | Out-Null

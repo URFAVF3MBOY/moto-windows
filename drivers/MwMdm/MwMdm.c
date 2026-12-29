@@ -61,6 +61,8 @@ static EVT_MBB_DEVICE_SEND_DEVICE_SERVICE_SESSION_DATA SendService;
 static EVT_MBB_DEVICE_CREATE_ADAPTER CreateAdapter;
 static KSTART_ROUTINE ModemThread;
 
+static PVOID volatile Owner;
+
 static uint64_t NowMs(void) { return KeQueryInterruptTime() / 10000U; }
 
 static ULONG Setting(PCWSTR Name, ULONG Default)
@@ -651,6 +653,7 @@ static VOID DeviceCleanup(WDFOBJECT Object)
         ExFreePoolWithTag(D->Bytes, 'mdwM');
     D->Pool = NULL;
     D->Bytes = NULL;
+    (void)InterlockedCompareExchangePointer(&Owner, NULL, Object);
 }
 
 static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
@@ -677,6 +680,8 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (!NT_SUCCESS(Status))
         return Status;
 
+    if (InterlockedCompareExchangePointer(&Owner, Device, NULL))
+        return STATUS_DEVICE_BUSY;
     MDM_DEVICE *D = ModemDevice(Device);
     D->Device = Device;
     KeInitializeSpinLock(&D->ObjectLock);
