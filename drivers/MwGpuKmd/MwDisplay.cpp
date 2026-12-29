@@ -38,6 +38,9 @@ struct MwDisplay
     static volatile LONG64  s_flipQpc, s_tickQpc;
     static volatile LONG    s_frames;
     static DXGKARGCB_NOTIFY_INTERRUPT_DATA s_vsyncData;
+    static DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 s_vsyncPlane;
+    static volatile ULONG   s_planeFlags;
+    static volatile LONG    s_planeFlips;
 
     static PUCHAR           s_fbs[3];
     static ULONG            s_fbPa[3];
@@ -116,6 +119,9 @@ FAST_MUTEX       MwDisplay::s_copyLock;
 volatile LONG64  MwDisplay::s_flipQpc, MwDisplay::s_tickQpc;
 volatile LONG    MwDisplay::s_frames;
 DXGKARGCB_NOTIFY_INTERRUPT_DATA MwDisplay::s_vsyncData;
+DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 MwDisplay::s_vsyncPlane;
+volatile ULONG   MwDisplay::s_planeFlags;
+volatile LONG    MwDisplay::s_planeFlips;
 
 enum { MW_BANDS = 4 };
 static struct {
@@ -814,8 +820,8 @@ void MwDisplay::CopyThread(PVOID)
         }
         LONG n = InterlockedIncrement(&s_frames);
         if (n <= 3 || (n % 600) == 0)
-            MwLog("MwGpuKmd: display: frame %d from %llx (%ux%u, rotation %u, vsync %s)\n", n, (ULONG64)s_flipAddr, s_srcWidth,
-                  s_srcHeight, (ULONG)s_rotation, s_vsyncOn ? "on" : "off");
+            MwLog("MwGpuKmd: display: frame %d from %llx (%ux%u, rotation %u, vsync %s), %d plane flips, flags %x\n", n,
+                  (ULONG64)s_flipAddr, s_srcWidth, s_srcHeight, (ULONG)s_rotation, s_vsyncOn ? "on" : "off", s_planeFlips, s_planeFlags);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -842,10 +848,25 @@ void MwDisplay::TimerDpc(PKDPC, PVOID scan, PVOID, PVOID)
     }
     if (s_vsyncOn) InterlockedExchange(&s_unreported, 0);
     RtlZeroMemory(&s_vsyncData, sizeof(s_vsyncData));
-    s_vsyncData.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-    s_vsyncData.CrtcVsync.VidPnTargetId = s_post.TargetId;
-    s_vsyncData.CrtcVsync.PhysicalAddress.QuadPart = s_shown;
-    s_vsyncData.CrtcVsync.PhysicalAdapterMask = 1;
+    if (g_MwWddm24) {
+        const LONG64 id = s_shown;
+        LARGE_INTEGER freq;
+        s_vsyncPlane.LayerIndex = 0;
+        s_vsyncPlane.PresentId = (ULONGLONG)id;
+        s_vsyncPlane.Flags.Value = 0;
+        s_vsyncData.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = s_post.TargetId;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = id ? 1 : 0;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &s_vsyncPlane;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = (ULONGLONG)KeQueryPerformanceCounter(&freq).QuadPart;
+        s_vsyncData.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = (ULONGLONG)freq.QuadPart;
+    } else {
+        s_vsyncData.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        s_vsyncData.CrtcVsync.VidPnTargetId = s_post.TargetId;
+        s_vsyncData.CrtcVsync.PhysicalAddress.QuadPart = s_shown;
+        s_vsyncData.CrtcVsync.PhysicalAdapterMask = 1;
+    }
     const DXGKRNL_INTERFACE *dx = s_adapter->GetDxgkInterface();
     BOOLEAN ret;
     dx->DxgkCbSynchronizeExecution(dx->DeviceHandle, NotifyVsync, NULL, 0, &ret);
@@ -1431,18 +1452,48 @@ NTSTATUS APIENTRY MwDdiSetVidPnSourceVisibility(IN_CONST_HANDLE h, IN_CONST_PDXG
     return STATUS_SUCCESS;
 }
 
-NTSTATUS APIENTRY MwDdiSetVidPnSourceAddress(IN_CONST_HANDLE h, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS a)
+static void MwFlip(CosKmdAllocation *al, UINT segment, LONG64 address, LONG64 report)
 {
-    UNREFERENCED_PARAMETER(h);
     LONG64 q = KeQueryPerformanceCounter(NULL).QuadPart;
     MwStatAdd(MW_STAT_FLIPS, 1);
     MwStatAdd(MW_STAT_FLIP_PHASE, q - MwDisplay::s_tickQpc);
     MwDisplay::s_flipQpc = q;
-    MwDisplay::s_pendingAlloc = (CosKmdAllocation *)a->hAllocation;
-    MwDisplay::s_flipAddr = a->PrimaryAddress.QuadPart;
-    MwDisplay::s_flipSegment = a->PrimarySegment;
-    InterlockedExchange64(&MwDisplay::s_pending, a->PrimaryAddress.QuadPart ? a->PrimaryAddress.QuadPart : 1);
+    MwDisplay::s_pendingAlloc = al;
+    MwDisplay::s_flipAddr = report;
+    MwDisplay::s_flipSegment = segment;
+    InterlockedExchange64(&MwDisplay::s_pending, address ? address : 1);
     if (MwDisplay::s_active && !(g_MwFlags & 1)) KeInsertQueueDpc(&MwDisplay::s_flipDpc, NULL, NULL);
+}
+
+NTSTATUS APIENTRY MwDdiSetVidPnSourceAddress(IN_CONST_HANDLE h, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS a)
+{
+    UNREFERENCED_PARAMETER(h);
+    MwFlip((CosKmdAllocation *)a->hAllocation, a->PrimarySegment, a->PrimaryAddress.QuadPart,
+           g_MwWddm24 ? MwDisplay::s_flipAddr : a->PrimaryAddress.QuadPart);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(IN_CONST_HANDLE h, INOUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 a)
+{
+    UNREFERENCED_PARAMETER(h);
+    a->OutputFlags.Value = 0;
+    for (UINT i = 0; a->ppPlanes && i < a->PlaneCount; i++) {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3 *p = a->ppPlanes[i];
+        if (!p) continue;
+        p->OutputFlags.Value = 0;
+        if (p->LayerIndex) continue;
+        const LONG64 id = p->PresentId ? (LONG64)p->PresentId : MwDisplay::s_flipAddr;
+        MwDisplay::s_planeFlags = p->InputFlags.Value;
+        InterlockedIncrement(&MwDisplay::s_planeFlips);
+        if (p->InputFlags.Enabled && p->ContextCount && p->ppContextData && p->ppContextData[0]) {
+            const DXGK_PRIMARYCONTEXTDATA *c = p->ppContextData[0];
+            MwFlip((CosKmdAllocation *)c->hAllocation, c->SegmentId, c->SegmentAddress.QuadPart, id);
+        } else if (!p->InputFlags.Enabled && p->PresentId) {
+            MwDisplay::s_flipAddr = id;
+            InterlockedExchange64(&MwDisplay::s_shown, id);
+            InterlockedExchange(&MwDisplay::s_unreported, 1);
+        }
+    }
     return STATUS_SUCCESS;
 }
 

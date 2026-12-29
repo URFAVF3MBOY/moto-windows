@@ -32,6 +32,7 @@ DXGKDDI_SYSTEM_DISPLAY_ENABLE MwDdiSystemDisplayEnable;
 DXGKDDI_SYSTEM_DISPLAY_WRITE MwDdiSystemDisplayWrite;
 DXGKDDI_UPDATEMONITORLINKINFO MwDdiUpdateMonitorLinkInfo;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
 ULONG g_MwWddm24;
 static bool s_mwDisplay;
 }
@@ -335,6 +336,7 @@ NTSTATUS CosKmdGlobal::DriverEntry(__in IN DRIVER_OBJECT* pDriverObject, __in IN
         {
             DriverInitializationData.DxgkDdiUpdateMonitorLinkInfo = MwDdiUpdateMonitorLinkInfo;
             DriverInitializationData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay;
+            DriverInitializationData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
         }
     }
     DriverInitializationData.DxgkDdiRender = CosKmContext::DdiRender;
