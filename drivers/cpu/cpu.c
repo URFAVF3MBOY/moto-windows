@@ -58,7 +58,7 @@ static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
 static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
 static volatile LONG gCapIx[NDOM];
-static ULONG gStretch = 4000, gStretchMhz = 1200, gStretchBig = 700;
+static ULONG gStretch = 4000, gStretchMhz = 1500, gStretchBig = 700;
 static ULONG gBoostMhz = 1550;
 static volatile LONG64 gBoostUntil;
 static volatile LONG gBoosts;
