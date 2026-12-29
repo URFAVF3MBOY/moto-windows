@@ -24,7 +24,8 @@
 - [x] Dual boot with Android
 - [N/A] Flashlight, somehow broke this too
 - [x] GPU (phone gets hot in games, cause not known, no 32-bit programs)
-- [ ] LTE/SMS
+- [x] LTE (data only, only tested on Verizon's network)
+- [ ] SMS
 - [x] microSD
 - [ ] Microphone
 - [ ] Sleep (screen off and waking up work, saves little power)
