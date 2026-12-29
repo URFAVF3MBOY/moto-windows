@@ -138,7 +138,7 @@ static volatile LONG g_ClkIdx;
 static GPU_REPLAY g_Rp;
 static volatile LONG g_Irqs, g_IrqsOurs;
 volatile LONG64 g_MwStats[16];
-volatile LONG g_MwFlags = 0xC40;
+volatile LONG g_MwFlags = 0x440;
 static volatile LONG g_FwGen;
 
 static BOOLEAN FwAllocBlock(GPU_BLOCK *b, ULONG size)
