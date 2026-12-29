@@ -62,7 +62,14 @@ NTSTATUS APIENTRY MwDdiPresent(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESENT 
 {
     UNREFERENCED_PARAMETER(hContext);
     MW_TRACE_DDI();
-    if (MwDisplayActive() && pPresent->Flags.Flip) return STATUS_SUCCESS;
+    if (MwDisplayActive() && pPresent->Flags.Flip) {
+        CosKmContext *c = (CosKmContext *)hContext;
+        HANDLE h = !c || !pPresent->pAllocationList ? NULL
+                 : c->GetFlags().VirtualAddressing ? pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation
+                                                   : pPresent->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+        MwDisplayFlipPresented(h ? ((CosKmdDeviceAllocation *)h)->m_pCosKmdAllocation : NULL);
+        return STATUS_SUCCESS;
+    }
 
     static volatile LONG s_n;
     LONG n = InterlockedIncrement(&s_n);

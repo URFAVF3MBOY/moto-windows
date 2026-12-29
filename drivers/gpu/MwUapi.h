@@ -146,6 +146,12 @@ typedef struct {
     unsigned int       Switches, HeatDowns, Refused, MeasuredKhz;
 } MW_ESC_CLOCKCTL;
 
+#define MW_ESC_FLIP_WAIT       14u
+typedef struct {
+    MW_ESCAPE_HDR      Hdr;
+    unsigned long long Va, Value;
+} MW_ESC_FLIPWAIT;
+
 #define MW_ESC_DRAM            13u
 #define MW_DRAM_REGS           24u
 typedef struct {

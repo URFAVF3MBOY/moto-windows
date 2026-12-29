@@ -38,6 +38,7 @@ BOOLEAN  MwHwKickUser(PVOID *Ctx, ULONG Type, PVOID MemCtx, const VOID *Static, 
                       ULONG CmdSize, PVOID After, volatile ULONG **pSync, ULONG *pJob);
 VOID     MwHwComputeCtxFree(PVOID Ctx);
 VOID     MwHwDumpCtx(PVOID Ctx, ULONG Type);
+NTSTATUS MwDisplayFlipWait(ULONG64 Va, ULONG64 Value);
 NTSTATUS MwDisplayReadScreen(ULONG64 Va, ULONG64 Size, ULONG Pitch, ULONG *Width, ULONG *Height, ULONG *Frames,
                              ULONG *Rotation);
 VOID     MwHwRewake(PVOID Ctx, ULONG Type, ULONG Fence, ULONG Try);

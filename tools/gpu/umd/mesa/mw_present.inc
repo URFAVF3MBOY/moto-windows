@@ -186,7 +186,7 @@ mw_thread_priority(void *thread)
 
 struct mw_esc { unsigned int Magic, Op; int Status; unsigned int Reserved; unsigned long long Va, Pa; };
 static bool
-mw_escape(unsigned op, unsigned long long va, struct mw_esc *out)
+mw_escape(unsigned op, unsigned long long va, struct mw_esc *out, unsigned long long pa = 0)
 {
    typedef LONG (APIENTRY *enum_fn)(D3DKMT_ENUMADAPTERS2 *);
    typedef LONG (APIENTRY *esc_fn)(const D3DKMT_ESCAPE *);
@@ -216,7 +216,7 @@ mw_escape(unsigned op, unsigned long long va, struct mw_esc *out)
          D3DKMT_ESCAPE x;
          memset(&e, 0, sizeof(e));
          memset(&x, 0, sizeof(x));
-         e.Magic = 0x6365776Du; e.Op = op; e.Status = -1; e.Va = va;
+         e.Magic = 0x6365776Du; e.Op = op; e.Status = -1; e.Va = va; e.Pa = pa;
          x.hAdapter = h;
          x.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
          x.pPrivateDriverData = &e;
@@ -1242,6 +1242,7 @@ mw_flip_fence(Device *dev)
          if (id > 0) {
             dev->mw_flipid = id;
             dev->mw_flipfence = c.hSyncObject;
+            dev->mw_flipcpu = (const volatile UINT64 *)c.Info.MonitoredFence.FenceValueCPUVirtualAddress;
          }
       }
    }
@@ -1264,6 +1265,22 @@ mw_flip_behind(Device *dev, UINT64 v)
       return false;
    }
    return true;
+}
+
+static bool
+mw_flip_told(Device *dev, UINT64 v)
+{
+   static int misses;
+   struct mw_esc e;
+   if (!dev->mw_flipcpu || misses > 200)
+      return false;
+   if (mw_escape(14, (ULONG_PTR)dev->mw_flipcpu, &e, v)) {
+      misses = 0;
+      MW_LOG_FIRST(1, "flips are shown when their fence says so");
+      return true;
+   }
+   misses++;
+   return false;
 }
 
 static HRESULT
@@ -1305,7 +1322,7 @@ mw_present_allocation(Device *dev, DXGI_DDI_ARG_PRESENT *pPresentData, Resource 
          pipe->screen->fence_reference(pipe->screen, &dev->mw_lastfence, NULL);
       }
       if (fence) {
-         if (queued && mw_flip_behind(dev, dev->mw_flipvalue)) {
+         if (queued && (mw_flip_told(dev, dev->mw_flipvalue) || mw_flip_behind(dev, dev->mw_flipvalue))) {
             dev->mw_lastfence = fence;
          } else {
             mw_fence_submitted(fence);

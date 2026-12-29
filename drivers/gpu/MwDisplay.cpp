@@ -49,6 +49,12 @@ struct MwDisplay
     static volatile LONG    s_next;
     static volatile LONG    s_reportSwap;
     static LONG64           s_nextFlip;
+    static LONG64           s_nextPa, s_nextValue, s_nextSince;
+    static volatile LONG    s_early;
+    static volatile LONG    s_second;
+    static LONG             s_secondBuffer;
+    static LONG64           s_secondFlip, s_secondPa, s_secondValue;
+    static bool Promote();
     static LONG             s_users[3];
     static ULONG            s_used[3], s_useSeq;
     static KSPIN_LOCK       s_useLock;
@@ -90,6 +96,10 @@ volatile LONG    MwDisplay::s_ready;
 volatile LONG    MwDisplay::s_next;
 volatile LONG    MwDisplay::s_reportSwap;
 LONG64           MwDisplay::s_nextFlip;
+LONG64           MwDisplay::s_nextPa, MwDisplay::s_nextValue, MwDisplay::s_nextSince;
+volatile LONG    MwDisplay::s_early, MwDisplay::s_second;
+LONG             MwDisplay::s_secondBuffer;
+LONG64           MwDisplay::s_secondFlip, MwDisplay::s_secondPa, MwDisplay::s_secondValue;
 LONG             MwDisplay::s_users[3];
 ULONG            MwDisplay::s_used[3], MwDisplay::s_useSeq;
 KSPIN_LOCK       MwDisplay::s_useLock;
@@ -304,6 +314,7 @@ static volatile ULONG *MwMapRegs(ULONG64 pa)
 
 void MwDisplay::ScanInit()
 {
+    s_early = 0; s_second = 0; s_nextPa = 0;
     s_front = 0; s_ready = 0; s_scanOn = 0; s_next = 0; s_reportSwap = 0;
     s_fbs[0] = s_fb; s_fbPa[0] = (ULONG)s_post.PhysicAddress.QuadPart;
     KeInitializeEvent(&s_scanWake, SynchronizationEvent, FALSE);
@@ -350,15 +361,73 @@ void MwDisplay::ScanInit()
 
 void MwDisplay::SwapNow()
 {
-    if (!s_ready) return;
+  while (s_ready) {
     MwScanSetAddress(s_fbPa[s_next]);
     s_front = s_next; s_fb = s_fbs[s_front];
     if (InterlockedExchange(&s_reportSwap, 0)) {
         InterlockedExchange64(&s_shown, s_nextFlip);
         InterlockedExchange(&s_unreported, 1);
     }
-    InterlockedExchange(&s_ready, 0);
-    KeSetEvent(&s_swapped, 0, FALSE);
+    if (!Promote()) KeSetEvent(&s_swapped, 0, FALSE);
+  }
+}
+
+bool MwDisplay::Promote()
+{
+    KIRQL q;
+    KeAcquireSpinLock(&s_useLock, &q);
+    const bool more = s_second != 0;
+    s_early = 0;
+    if (more) {
+        s_next = s_secondBuffer; s_nextFlip = s_secondFlip;
+        s_nextPa = s_secondPa; s_nextValue = s_secondValue; s_nextSince = MwUs();
+        s_second = 0;
+        s_reportSwap = 1;
+    } else {
+        InterlockedExchange(&s_ready, 0);
+    }
+    KeReleaseSpinLock(&s_useLock, q);
+    return more;
+}
+
+static bool MwDrawn(LONG64 pa, LONG64 value)
+{
+    if (!pa) return true;
+    ULONG64 v = 0; SIZE_T n = 0; MM_COPY_ADDRESS a;
+    a.PhysicalAddress.QuadPart = pa;
+    if (!NT_SUCCESS(MmCopyMemory(&v, a, sizeof(v), MM_COPY_MEMORY_PHYSICAL, &n)) || n != sizeof(v)) return true;
+    return v >= (ULONG64)value;
+}
+enum { MW_DRAW_LIMIT = 250000 };
+static void MwWaitDrawn(CosKmdAllocation *al)
+{
+    if (!al || al->m_magic != CosAllocationExchange::kMagic || !al->m_mwWaitPa) return;
+    LARGE_INTEGER t; t.QuadPart = -10LL * 300;
+    for (const LONG64 end = MwUs() + MW_DRAW_LIMIT; !MwDrawn(al->m_mwWaitPa, al->m_mwWaitValue) && MwUs() < end; )
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+static volatile PETHREAD s_waitThread;
+static LONG64 s_waitPa, s_waitValue;
+extern "C" NTSTATUS MwDisplayFlipWait(ULONG64 va, ULONG64 value)
+{
+    if (!MwDisplay::s_active || !MwDisplay::s_scanOn) return STATUS_NOT_SUPPORTED;
+    if ((va & 7) || va >= (ULONG64)MmUserProbeAddress || !MmIsAddressValid((PVOID)va)) return STATUS_INVALID_PARAMETER;
+    const LONG64 pa = MmGetPhysicalAddress((PVOID)va).QuadPart;
+    if (!pa) return STATUS_INVALID_PARAMETER;
+    s_waitThread = NULL;
+    s_waitPa = pa; s_waitValue = (LONG64)value;
+    KeMemoryBarrier();
+    s_waitThread = PsGetCurrentThread();
+    return STATUS_SUCCESS;
+}
+void MwDisplayFlipPresented(CosKmdAllocation *al)
+{
+    const bool told = s_waitThread == PsGetCurrentThread();
+    if (told) s_waitThread = NULL;
+    if (!al || al->m_magic != CosAllocationExchange::kMagic) return;
+    al->m_mwWaitValue = told ? s_waitValue : 0;
+    al->m_mwWaitPa = told ? s_waitPa : 0;
 }
 
 void MwDisplay::ScanThread(PVOID)
@@ -367,7 +436,7 @@ void MwDisplay::ScanThread(PVOID)
     PEX_TIMER timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
     const ULONG height = s_post.Height;
     LONG64 vb = 0, lastTick = 0;
-    ULONG swaps = 0, late = 0, still = 0, seen = ~0u;
+    ULONG held = 0, swaps = 0, late = 0, still = 0, seen = ~0u;
     const ULONG firstVfp = MwVfp();
     while (!s_stop && timer) {
         if (!(g_MwFlags & MW_TWO_BUFFERS)) {
@@ -422,10 +491,11 @@ void MwDisplay::ScanThread(PVOID)
         }
         if (s_ready) {
             while (MwScanLine() < height && MwUs() < vb + 1000) YieldProcessor();
+            const bool drawn = MwDrawn(s_nextPa, s_nextValue) || MwUs() - s_nextSince > MW_DRAW_LIMIT;
             KIRQL q;
             KeRaiseIrql(DISPATCH_LEVEL, &q);
             now = MwUs();
-            bool ok = MwScanLine() >= height && now < vb + gap - 150;
+            bool ok = drawn && MwScanLine() >= height && now < vb + gap - 150;
             if (ok) MwScanSetAddress(s_fbPa[s_next]);
             KeLowerIrql(q);
             if (ok) {
@@ -434,12 +504,17 @@ void MwDisplay::ScanThread(PVOID)
                     InterlockedExchange64(&s_shown, s_nextFlip);
                     InterlockedExchange(&s_unreported, 1);
                 }
-                InterlockedExchange(&s_ready, 0);
-                KeSetEvent(&s_swapped, 0, FALSE);
+                if (!Promote()) KeSetEvent(&s_swapped, 0, FALSE);
+                else if (MwUs() >= tick) { s_early = 1; }
                 swaps++;
-            } else late++;
+            } else if (drawn) late++;
+            else { held++; if (MwUs() >= tick) s_early = 1; }
+            if (s_ready && s_early && InterlockedExchange(&s_reportSwap, 0)) {
+                InterlockedExchange64(&s_shown, s_nextFlip);
+                InterlockedExchange(&s_unreported, 1);
+            }
             if (swaps == 1 || (ok && swaps % 1800 == 0))
-                MwLog("gpu: display: %u swaps between frames, %u put off by a frame; OVL address %08x, INTSTA %08x\n", swaps, late,
+                MwLog("gpu: display: %u swaps between frames, %u put off by a frame, %u still drawn; OVL address %08x, INTSTA %08x\n", swaps, late, held,
                       READ_REGISTER_ULONG(s_ovl + 0xF40 / 4), READ_REGISTER_ULONG(s_ovl + 0x08 / 4));
         }
         if (MwUs() >= tick) { lastTick = tick; KeInsertQueueDpc(&s_scanDpc, NULL, NULL); }
@@ -493,17 +568,32 @@ bool MwDisplay::ShowDirect(CosKmdAllocation *alloc, LONG64 flip)
     if (!alloc || alloc->m_magic != CosAllocationExchange::kMagic || !alloc->m_mwScreen) return false;
     if ((SIZE_T)alloc->m_mwScreenPages < ((SIZE_T)s_post.Pitch * s_post.Height) >> PAGE_SHIFT) return false;
     const LONG b = alloc->m_mwScreen - 1;
-    LARGE_INTEGER limit; limit.QuadPart = -10LL * 1000 * 100;
+    LARGE_INTEGER limit; limit.QuadPart = -10LL * 1000 * 300;
+    {
+        KIRQL q;
+        KeAcquireSpinLock(&s_useLock, &q);
+        const bool behind = s_ready && s_early && !s_second && !s_reportSwap && s_scanOn && b != s_next;
+        if (behind) {
+            s_secondBuffer = b; s_secondFlip = flip;
+            s_secondPa = alloc->m_mwWaitPa; s_secondValue = alloc->m_mwWaitValue;
+            s_second = 1;
+        }
+        KeReleaseSpinLock(&s_useLock, q);
+        if (behind) return true;
+    }
     if (s_ready) KeWaitForSingleObject(&s_swapped, Executive, KernelMode, FALSE, &limit);
     if (s_scanOn && !s_ready && b != s_front) {
         KeClearEvent(&s_swapped);
         s_nextFlip = flip;
         s_next = b;
+        s_nextPa = alloc->m_mwWaitPa; s_nextValue = alloc->m_mwWaitValue; s_nextSince = MwUs();
+        s_early = 0;
         InterlockedExchange(&s_reportSwap, 1);
         InterlockedExchange(&s_ready, 1);
         KeSetEvent(&s_scanWake, 0, FALSE);
         return true;
     }
+    MwWaitDrawn(alloc);
     if (b != s_front) {
         MwScanSetAddress(s_fbPa[b]);
         s_front = b; s_fb = s_fbs[b];
@@ -617,6 +707,7 @@ void MwDisplay::Show(LONG64 addr, CosKmdAllocation *alloc)
             __dsb(_ARM64_BARRIER_SY);
             KeClearEvent(&s_swapped);
             s_next = to;
+            s_nextPa = 0; s_early = 0;
             InterlockedExchange(&s_reportSwap, 0);
             InterlockedExchange(&s_ready, 1);
             KeSetEvent(&s_scanWake, 0, FALSE);
@@ -814,6 +905,7 @@ void MwDisplay::CopyThread(PVOID)
         ExAcquireFastMutex(&s_copyLock);
         const bool direct = ShowDirect(alloc, flip);
         const bool late = !direct && (g_MwFlags & 1) != 0;
+        if (!direct) MwWaitDrawn(alloc);
         if (!direct && !late) {
             InterlockedExchange64(&s_shown, flip);
             InterlockedExchange(&s_unreported, 1);

@@ -1648,6 +1648,11 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
         h->Status = ClkEscape((MW_ESC_CLOCKCTL *)Data);
         return STATUS_SUCCESS;
     }
+    if (h->Op == MW_ESC_FLIP_WAIT) {
+        if (Size < sizeof(MW_ESC_FLIPWAIT)) { h->Status = STATUS_BUFFER_TOO_SMALL; return STATUS_SUCCESS; }
+        h->Status = MwDisplayFlipWait(((MW_ESC_FLIPWAIT *)Data)->Va, ((MW_ESC_FLIPWAIT *)Data)->Value);
+        return STATUS_SUCCESS;
+    }
     if (h->Op == MW_ESC_DRAM) {
         if (Size < sizeof(MW_ESC_DRAMCTL)) { h->Status = STATUS_BUFFER_TOO_SMALL; return STATUS_SUCCESS; }
         h->Status = DramEscape((MW_ESC_DRAMCTL *)Data);

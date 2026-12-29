@@ -17,6 +17,7 @@ void MwDisplayStop();
 struct CosKmdAllocation;
 ULONG64 MwDisplayRedirect(CosKmdAllocation *al, ULONG64 offset, ULONG64 pa);
 void MwDisplayForget(CosKmdAllocation *al);
+void MwDisplayFlipPresented(CosKmdAllocation *al);
 bool MwDisplayActive();
 void MwDisplayVsync(bool on);
 void MwDisplayPanelPower(bool on);
