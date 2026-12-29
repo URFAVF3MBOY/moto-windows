@@ -219,6 +219,7 @@ typedef struct _DEVEXT {
 #define DMA_VERIFY_SMALL 16
 #define DMA_DEFAULT    0
 #define DMA_CUR        0x94
+#define BUS_DEFAULT    1
 #define SD_EDMA        (-5)
 
 static VOID CacheOp(PDEVEXT x, PVOID va, ULONG n, BOOLEAN inval)
@@ -399,6 +400,19 @@ static INT32 VerifyWrite(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf)
     return SD_EDMA;
 }
 
+static VOID Recover(VOID)
+{
+    static ULONG times;
+    BOOLEAN ok;
+    if (mSd.Mode < 2) return;
+    SdResetHw();
+    WaitUntil(SdDat0High, 500000);
+    ok = ++times % 3 ? SdTune() : SdSetMode(mSd.Mode - 1);
+    while (!ok && mSd.Mode > 1) ok = SdSetMode(mSd.Mode - 1);
+    if (!ok) SdSlow();
+    Log("sdcard: recovered, time %u: mode %u, %u Hz\n", times, mSd.Mode, mSd.ClockHz);
+}
+
 static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off, BOOLEAN write)
 {
     INT32 st = SD_OK;
@@ -412,6 +426,7 @@ static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off
             if (st == SD_OK && !write && (x->DmaMode & DMA_VERIFY)) st = Verify(x, lba, count, buf);
             if (st == SD_OK && write && (x->DmaMode & DMA_VERIFY_WRITES) && !((x->DmaMode & DMA_VERIFY_SMALL) && count >= 128)) st = VerifyWrite(x, lba, count, buf);
             if (st == SD_OK) { x->DmaBad = 0; if (g_Log) CNT(4)++; return SD_OK; }
+            Recover();
         }
         if (tries && (x->DmaBad = before + 1) >= 4) {
             x->DmaMode = 0;
@@ -422,7 +437,10 @@ static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off
     for (; count; count -= n, lba += n, buf += n * 512) {
         n = count > 128 ? 128 : count;
         st = SdXfer(lba, n, (UINT32 *)buf, write);
-        if (st != SD_OK) st = SdXfer(lba, n, (UINT32 *)buf, write);
+        if (st != SD_OK) {
+            Recover();
+            st = SdXfer(lba, n, (UINT32 *)buf, write);
+        }
         if (st != SD_OK) return st;
     }
     return SD_OK;
@@ -744,11 +762,14 @@ static VOID ReadMode(PDEVEXT x)
     ULONG n = sizeof(ULONG);
     PUCHAR p = StorPortAllocateRegistryBuffer(x, &n);
     x->DmaMode = DMA_DEFAULT;
+    mSd.MaxMode = BUS_DEFAULT;
     if (!p) return;
     n = sizeof(ULONG);
     if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 31;
+    n = sizeof(ULONG);
+    if (StorPortRegistryRead(x, (PUCHAR)"MwBus", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) mSd.MaxMode = *(PULONG)p & 3;
     StorPortFreeRegistryBuffer(x, p);
-    Log("sdcard: dma mode %u\n", x->DmaMode);
+    Log("sdcard: dma mode %u, bus mode up to %u\n", x->DmaMode, mSd.MaxMode);
 }
 
 static ULONG HwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation, PCHAR ArgumentString,

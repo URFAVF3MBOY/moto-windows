@@ -73,6 +73,8 @@ typedef struct {
   UINT32  Csd[4];
   UINT64  Blocks;
   UINT32  ClockHz;
+  UINT32  Mode;
+  UINT32  MaxMode;
 } SD_CARD;
 
 STATIC SD_CARD mSd;
@@ -248,8 +250,12 @@ STATIC
 VOID
 SdSetClock (UINT32 Hz)
 {
-  UINT32 Div, Sclk;
-  if (Hz >= SD_SRC_HZ / 2) {
+  UINT32 Div, Sclk, Ckmod = 0;
+  if (Hz >= SD_SRC_HZ) {
+    Ckmod = 1;
+    Div   = 0;
+    Sclk  = SD_SRC_HZ;
+  } else if (Hz >= SD_SRC_HZ / 2) {
     Div  = 0;
     Sclk = SD_SRC_HZ / 2;
   } else {
@@ -257,11 +263,14 @@ SdSetClock (UINT32 Hz)
     Sclk = SD_SRC_HZ / 4 / Div;
   }
   SdClr (MSDC_CFG, 1u << 22);
-  SdField (MSDC_CFG, 0x3FFF00u, (0u << 12) | Div);
+  SD_W32 (SD_TOPCKGEN + 0x64, 1u << 15);
+  SdField (MSDC_CFG, 0x3FFF00u, (Ckmod << 12) | Div);
+  SD_W32 (SD_TOPCKGEN + 0x68, 1u << 15);
   for (UINT32 i = 0; i < 10000 && (SdR (MSDC_CFG) & CFG_CKSTB) == 0; i++) {
     SD_STALL (1);
   }
   mSd.ClockHz = Sclk;
+  SdField (SDC_CFG, 0xFFu << 24, Sclk > 50000000 ? Sclk / 3000000 : 3);
 }
 
 STATIC
@@ -388,6 +397,7 @@ SdCsdBits (UINT32 Hi, UINT32 Lo)
 }
 
 STATIC INT32 SdHighSpeed (VOID);
+STATIC VOID  SdFaster (VOID);
 
 STATIC
 INT32
@@ -399,6 +409,7 @@ SdInit (BOOLEAN PowerCycle)
   (VOID)PowerCycle;
   mSd.Ready = FALSE;
   mSd.Rca   = 0;
+  mSd.Mode  = 0;
   SdClocksAndPins ();
   mSd.Present = (SD_R32 (SD_GPIO + 0x200) & (1u << 14)) != 0;
   SdLogState (0);
@@ -481,6 +492,9 @@ SdInit (BOOLEAN PowerCycle)
     if (SdHighSpeed () != SD_OK) {
       SD_LOG (("sdcard: high speed failed, staying at default speed\n"));
       SdSetClock (25000000);
+    } else {
+      mSd.Mode = 1;
+      SdFaster ();
     }
   }
   SD_LOG (("sdcard: card ready, 4-bit, %u Hz\n", mSd.ClockHz));
@@ -587,12 +601,12 @@ STATIC INT32 SdWrite (UINT64 Lba, UINT32 Count, CONST UINT32 *Buf) { return SdXf
 
 STATIC
 INT32
-SdHighSpeed (VOID)
+SdSwitchFn (BOOLEAN Set, UINT32 Fn, UINT32 *Sts)
 {
-  UINT32 Sts[16], R;
+  UINT32 R;
   SdSet (MSDC_CFG, CFG_PIO);
   SdW (SDC_BLK_NUM, 1);
-  INT32 St = SdCmd (6, 0x80FFFFF1u, RSP_R1, (64u << 16) | (1u << 11), &R);
+  INT32 St = SdCmd (6, (Set ? 0x80FFFFF0u : 0x00FFFFF0u) | Fn, RSP_R1, (64u << 16) | (1u << 11), &R);
   if (St != SD_OK) {
     return St;
   }
@@ -602,6 +616,18 @@ SdHighSpeed (VOID)
     SD_LOG (("sdcard: CMD6 status read failed (%u words left, INT %08x)\n", Left, Int));
     SdResetHw ();
     return SD_EDATA;
+  }
+  return SD_OK;
+}
+
+STATIC
+INT32
+SdHighSpeed (VOID)
+{
+  UINT32 Sts[16];
+  INT32  St = SdSwitchFn (TRUE, 1, Sts);
+  if (St != SD_OK) {
+    return St;
   }
   UINT8 Fn = ((UINT8 *)Sts)[16] & 0xF;
   SD_LOG (("sdcard: CMD6 high speed: group 1 -> %u (status %08x %08x %08x %08x %08x)\n", Fn, Sts[0], Sts[1], Sts[2],
@@ -613,3 +639,189 @@ SdHighSpeed (VOID)
   SdSetClock (50000000);
   return SD_OK;
 }
+
+STATIC
+VOID
+SdDelay (UINT32 D)
+{
+  SD_W32 (SD_TOP + TOP_CMD, (SD_R32 (SD_TOP + TOP_CMD) & ~(0x1Fu << 5)) | (D << 5));
+  SD_W32 (SD_TOP + TOP_CONTROL, (SD_R32 (SD_TOP + TOP_CONTROL) & ~(0x1Fu << 7)) | (D << 7));
+}
+
+STATIC CONST UINT8 mTuneBlock[64] = {
+  0xFF, 0x0F, 0xFF, 0x00, 0xFF, 0xCC, 0xC3, 0xCC, 0xC3, 0x3C, 0xCC, 0xFF, 0xFE, 0xFF, 0xFE, 0xEF,
+  0xFF, 0xDF, 0xFF, 0xDD, 0xFF, 0xFB, 0xFF, 0xFB, 0xBF, 0xFF, 0x7F, 0xFF, 0x77, 0xF7, 0xBD, 0xEF,
+  0xFF, 0xF0, 0xFF, 0xF0, 0x0F, 0xFC, 0xCC, 0x3C, 0xCC, 0x33, 0xCC, 0xCF, 0xFF, 0xEF, 0xFF, 0xEE,
+  0xFF, 0xFD, 0xFF, 0xFD, 0xDF, 0xFF, 0xBF, 0xFF, 0xBB, 0xFF, 0xF7, 0xFF, 0xF7, 0x7F, 0x7B, 0xDE
+};
+
+STATIC
+BOOLEAN
+SdTuneOnce (VOID)
+{
+  UINT32 Buf[16], R;
+  SdSet (MSDC_CFG, CFG_PIO);
+  SdW (SDC_BLK_NUM, 1);
+  BOOLEAN Ok = SdCmd (19, 0, RSP_R1, (64u << 16) | (1u << 11), &R) == SD_OK;
+  if (Ok) {
+    UINT32 Left = SdPioIn (Buf, 16);
+    Ok = Left == 0 && (SdDataDone () & (INT_XFER_COMPL | INT_DATTMO | INT_DATCRCERR)) == INT_XFER_COMPL;
+    for (UINT32 i = 0; Ok && i < 64; i++) {
+      Ok = ((UINT8 *)Buf)[i] == mTuneBlock[i];
+    }
+  } else {
+    SD_STALL (200);
+  }
+  if (!Ok) {
+    SdResetHw ();
+  }
+  return Ok;
+}
+
+STATIC
+UINT32
+SdWindow (UINT32 Map, UINT32 *Mid)
+{
+  UINT32 Best = 0, Start = 0, Len = 0;
+  for (UINT32 i = 0; i <= 32; i++) {
+    if (i < 32 && ((Map >> i) & 1) != 0) {
+      Len++;
+      continue;
+    }
+    if (Len > Best) {
+      Best  = Len;
+      Start = i - Len;
+    }
+    Len = 0;
+  }
+  *Mid = Start + (Start == 0 ? Best / 3 : Best / 2);
+  return Best;
+}
+
+#define IOCON_FALLING  ((1u << 1) | (1u << 2) | (1u << 8))
+
+STATIC
+BOOLEAN
+SdTune (VOID)
+{
+  UINT32 Map[2] = { 0, 0 }, Len[2], Mid[2], Cfg = SdR (SDC_CFG);
+  SdField (SDC_CFG, 0xFFu << 24, 1);
+  for (UINT32 e = 0; e < 2; e++) {
+    SdW (MSDC_IOCON, (SdR (MSDC_IOCON) & ~IOCON_FALLING) | (e ? IOCON_FALLING : 0));
+    for (UINT32 i = 0; i < 32; i++) {
+      SdDelay (i);
+      if (SdTuneOnce () && SdTuneOnce () && SdTuneOnce ()) {
+        Map[e] |= 1u << i;
+      }
+    }
+    Len[e] = SdWindow (Map[e], &Mid[e]);
+  }
+  UINT32 Pick = Len[1] > Len[0] ? 1 : 0;
+  SdW (MSDC_IOCON, (SdR (MSDC_IOCON) & ~IOCON_FALLING) | (Pick ? IOCON_FALLING : 0));
+  SdDelay (Len[Pick] ? Mid[Pick] : 0);
+  SdW (SDC_CFG, Cfg);
+  SD_LOG (("sdcard: tuning at %u Hz: rising %08x falling %08x -> edge %u delay %u of %u good\n", mSd.ClockHz, Map[0],
+    Map[1], Pick, Mid[Pick], Len[Pick]));
+  return Len[Pick] >= 5;
+}
+
+STATIC
+VOID
+SdSlow (VOID)
+{
+  SdW (MSDC_IOCON, SdR (MSDC_IOCON) & ~IOCON_FALLING);
+  SdDelay (0);
+  SdSetClock (50000000);
+  SdResetHw ();
+}
+
+STATIC
+BOOLEAN
+SdSetMode (UINT32 Mode)
+{
+  UINT32 Sts[16];
+  SdSlow ();
+  if (SdSwitchFn (TRUE, Mode, Sts) != SD_OK || (((UINT8 *)Sts)[16] & 0xF) != Mode) {
+    return FALSE;
+  }
+  SD_STALL (10);
+  mSd.Mode = Mode;
+  if (Mode < 2) {
+    return TRUE;
+  }
+  SdSetClock (Mode == 3 ? SD_SRC_HZ : SD_SRC_HZ / 2);
+  return SdTune ();
+}
+
+STATIC
+VOID
+SdFaster (VOID)
+{
+  UINT32 Sts[16];
+  if (SdSwitchFn (FALSE, 1, Sts) != SD_OK) {
+    return;
+  }
+  UINT32 Can = ((UINT8 *)Sts)[13];
+  SD_LOG (("sdcard: access modes offered %02x, allowed up to %u\n", Can, mSd.MaxMode));
+  for (UINT32 Mode = mSd.MaxMode > 3 ? 3 : mSd.MaxMode; Mode >= 2; Mode--) {
+    if (((Can >> Mode) & 1) != 0 && SdSetMode (Mode)) {
+      return;
+    }
+  }
+  if (mSd.ClockHz != SD_SRC_HZ / 4 && !SdSetMode (1)) {
+    SdSlow ();
+  }
+}
+
+#ifndef SD_NO_PMIC
+#define VOSEL_1V8  4u
+
+STATIC
+BOOLEAN
+SdSwitch18 (VOID)
+{
+  UINT32 R = 0, i;
+  SdInitHost ();
+  SdSetClock (400000);
+  SdSet (MSDC_CFG, CFG_CKPDN);
+  SD_STALL (1000);
+  SdClr (MSDC_CFG, CFG_CKPDN);
+  mSd.Rca = 0;
+  SdCmd (0, 0, RSP_NONE, 0, 0);
+  SD_STALL (1000);
+  if (SdCmd (8, 0x1AA, RSP_R1, 0, &R) != SD_OK || (R & 0xFFF) != 0x1AA) {
+    return FALSE;
+  }
+  for (i = 0; i < 100; i++) {
+    if (SdAppCmd (41, 0x41FF8000u, RSP_R3, &R) != SD_OK) {
+      return FALSE;
+    }
+    if (R & 0x80000000u) {
+      break;
+    }
+    SD_STALL (10000);
+  }
+  SD_LOG (("sdcard: OCR %08x after %u tries\n", R, i));
+  if ((R & 0xC1000000u) != 0xC1000000u) {
+    return FALSE;
+  }
+  if (SdCmd (11, 0, RSP_R1, 1u << 30, &R) != SD_OK) {
+    return FALSE;
+  }
+  SdClr (MSDC_CFG, CFG_CKPDN);
+  SD_STALL (1000);
+  UINT32 Low = SdR (MSDC_PS);
+  if (Low & (1u << 16)) {
+    SD_LOG (("sdcard: CMD11 without an answer on DAT (PS %08x)\n", Low));
+    return FALSE;
+  }
+  SdPmicUpdate (MT6369_VMC_VOSEL, 0xF, VOSEL_1V8);
+  SD_STALL (15000);
+  SdSet (MSDC_CFG, CFG_CKPDN);
+  SD_STALL (3000);
+  UINT32 High = SdR (MSDC_PS);
+  SdClr (MSDC_CFG, CFG_CKPDN);
+  SD_LOG (("sdcard: 1.8 V: PS %08x -> %08x, VMC %02x\n", Low, High, (UINT32)SdPmicRead (MT6369_VMC_VOSEL)));
+  return (High & (0xFu << 16)) == (0xFu << 16);
+}
+#endif

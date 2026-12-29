@@ -150,7 +150,14 @@ MwSdEntry (
   if (!Writes && CompareMem (Mark, "MWSDPRB1", 8) != 0) {
     SdClocksAndPins ();
     SdPowerCycle ();
-    DEBUG ((EFI_D_WARN, "sdcard: card power on (VMCH/VMC 2.9 V)\n"));
+    if ((SD_R32 (SD_GPIO + 0x200) & (1u << 14)) == 0) {
+      DEBUG ((EFI_D_WARN, "sdcard: no card, power on (VMCH/VMC 2.9 V)\n"));
+    } else if (SdSwitch18 ()) {
+      DEBUG ((EFI_D_WARN, "sdcard: card power on (VMCH 2.9 V, I/O 1.8 V)\n"));
+    } else {
+      SdPowerCycle ();
+      DEBUG ((EFI_D_WARN, "sdcard: card power on (VMCH/VMC 2.9 V)\n"));
+    }
     return EFI_SUCCESS;
   }
   CopyMem (Mark, "MWSDDONE", 8);
