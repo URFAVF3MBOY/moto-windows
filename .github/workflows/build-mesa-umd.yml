@@ -349,9 +349,14 @@ jobs:
           $c = $c.Replace("screen->context_create(screen, NULL, 0);", "screen->context_create(screen, NULL, (mw_umd_flags() & 1) ? PIPE_CONTEXT_PREFER_THREADED : 0);")
           $c = $c -replace '(?m)^HRESULT APIENTRY\r?\nCreateDevice\(', "extern `"C`" unsigned mw_umd_flags(void);`nHRESULT APIENTRY`nCreateDevice("
           $c = Once $c "extern `"C`" unsigned mw_umd_flags(void);" 1 "Device.cpp"
+          $c = Once $c "   pDevice->pipe = pipe;" 1 "Device.cpp"
+          $c = $c.Replace("   pDevice->pipe = pipe;", "   if (!pipe) {`n      if (mw_gpu_worked())`n         mw_shell_restarts();`n      return E_FAIL;`n   }`n   mw_gpu_works();`n   pDevice->pipe = pipe;")
+          $c = $c.Replace("extern `"C`" unsigned mw_umd_flags(void);", "extern `"C`" unsigned mw_umd_flags(void);`nextern `"C`" int mw_gpu_worked(void);`nextern `"C`" void mw_gpu_works(void);`nextern `"C`" void mw_shell_restarts(void);")
           Set-Content $dv $c
           $zc = "mesa\src\gallium\drivers\zink\zink_context.c"
           $c = (Get-Content $zc -Raw).Replace("`r`n", "`n")
+          $c = Once $c "fail:`n   if (ctx)`n      zink_context_destroy(&ctx->base);" 1 "zink_context.c"
+          $c = $c.Replace("fail:`n   if (ctx)`n      zink_context_destroy(&ctx->base);", "fail:`n   if (ctx && ctx->bs)`n      zink_context_destroy(&ctx->base);")
           $c = Once $c "   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base," 1 "zink_context.c"
           $c = $c.Replace("   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base,", "   {`n      extern unsigned mw_umd_flags(void);`n      if (!(mw_umd_flags() & 2))`n         screen->driver_workarounds.track_renderpasses = false;`n   }`n   struct threaded_context *tc = (struct threaded_context*)threaded_context_create(&ctx->base,")
           Set-Content $zc $c
