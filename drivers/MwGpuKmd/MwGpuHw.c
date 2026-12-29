@@ -742,8 +742,8 @@ VOID MwHwMemCtxFree(PVOID Handle)
     MW_MEMCTX *c = (MW_MEMCTX *)Handle;
     if (!c) return;
     if (c->FwCtx && g_FwRunning && c->Gen == (ULONG)g_FwGen) {
-        KccbLock();
-        if (GpuFwMmuInvalidate(&g_Fw, RGXFWIF_MMUCACHEDATA_FLAGS_PT | RGXFWIF_MMUCACHEDATA_FLAGS_PD |
+        CleanLock();
+        if (GpuFwJobsIdle() && GpuFwMmuInvalidate(&g_Fw, RGXFWIF_MMUCACHEDATA_FLAGS_PT | RGXFWIF_MMUCACHEDATA_FLAGS_PD |
                                RGXFWIF_MMUCACHEDATA_FLAGS_PC | RGXFWIF_MMUCACHEDATA_FLAGS_CTX_ALL))
         {
             GpuFwFree(&g_Fw, c->FwOff, sizeof(RGXFWIF_FWMEMCONTEXT));
@@ -751,7 +751,7 @@ VOID MwHwMemCtxFree(PVOID Handle)
         }
         else
             Log("MwGpuKmd: MMU invalidate failed, memory context %08x kept\n", c->FwCtxAddr);
-        KccbUnlock();
+        CleanUnlock();
     }
     ExFreePoolWithTag(c, TAG);
 }
@@ -793,22 +793,25 @@ static VOID MmuBeforeKick(VOID)
 BOOLEAN MwHwMmuFlush(PVOID *Handle, ULONG64 PcPa)
 {
     MW_MEMCTX *c = (MW_MEMCTX *)*Handle;
-    BOOLEAN ok;
+    BOOLEAN ok, clean;
     IMG_UINT32 Off;
 
     if (!g_FwRunning) return FALSE;
     if (KeGetCurrentIrql() > APC_LEVEL) { Log("MwGpuKmd: MMU flush at IRQL %u skipped\n", KeGetCurrentIrql()); return FALSE; }
-    KccbLock();
+    clean = !c || c->FwCtx == NULL || c->Gen != (ULONG)g_FwGen || c->Pc != PcPa;
+    if (clean) CleanLock(); else KccbLock();
+    if (clean && !GpuFwJobsIdle()) { CleanUnlock(); return FALSE; }
+    c = (MW_MEMCTX *)*Handle;
     if (!c) {
         c = (MW_MEMCTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), TAG);
-        if (!c) { KccbUnlock(); return FALSE; }
+        if (!c) { if (clean) CleanUnlock(); else KccbUnlock(); return FALSE; }
         *Handle = c;
     }
     if (c->FwCtx == NULL || c->Gen != (ULONG)g_FwGen) {
         if ((Off = GpuFwAlloc(&g_Fw, sizeof(RGXFWIF_FWMEMCONTEXT), 64, (void **)&c->FwCtx)) == 0) {
             Log("MwGpuKmd: no firmware heap left for a memory context\n");
             c->FwCtx = NULL;
-            KccbUnlock();
+            if (clean) CleanUnlock(); else KccbUnlock();
             return FALSE;
         }
         c->FwCtxAddr = GpuFwAddrUc(Off);
@@ -829,7 +832,7 @@ BOOLEAN MwHwMmuFlush(PVOID *Handle, ULONG64 PcPa)
     ok = GpuFwMmuInvalidate(&g_Fw, RGXFWIF_MMUCACHEDATA_FLAGS_PT | RGXFWIF_MMUCACHEDATA_FLAGS_PD |
                             RGXFWIF_MMUCACHEDATA_FLAGS_PC | RGXFWIF_MMUCACHEDATA_FLAGS_CTX_ALL |
                             RGXFWIF_MMUCACHEDATA_FLAGS_INTERRUPT);
-    KccbUnlock();
+    if (clean) CleanUnlock(); else KccbUnlock();
     return ok;
 }
 

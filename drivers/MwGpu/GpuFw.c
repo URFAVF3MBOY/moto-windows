@@ -881,6 +881,12 @@ GpuFwLogStopped (GPU_FW *Fw)
   STATIC CONST CHAR8 *CONST Name[] = { "D0", "D1", "A0", "A1" };
   STATIC CONST UINT32 Unit[] = { META_CR_TXUD0_ID, META_CR_TXUD1_ID, META_CR_TXUA0_ID, META_CR_TXUA1_ID };
   GpuFwLogShared (Fw);
+  for (UINT32 i = 24; i-- > 0;) {
+    IMG_UINT32 At = (Fw->KccbCtl->ui32WriteOffset - 1 - i) & Fw->KccbCtl->ui32WrapMask;
+    CONST volatile IMG_UINT32 *W = (CONST volatile IMG_UINT32 *)(Fw->Kccb + At * Fw->KccbCtl->ui32CmdSize);
+    GPU_LOG (("MwGpu:   command %u: %08x %08x %08x %08x %08x %08x, answer %x\n", At, W[0], W[1], W[2], W[3], W[4], W[5],
+              Fw->KccbRtn[At]));
+  }
   for (UINT32 u = 0; u < 4; u++) {
     for (UINT32 b = 0; b < (u < 2 ? 16u : 8u); b += 8) {
       UINT32 V[8];
