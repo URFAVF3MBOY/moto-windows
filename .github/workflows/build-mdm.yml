@@ -9,6 +9,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
+      - name: Mobile broadband parts of the WDK
+        shell: pwsh
+        run: |
+          $k = "C:\Program Files (x86)\Windows Kits\10"
+          Get-ChildItem "$k\Include", "$k\Lib" -Recurse -Filter *mbbcx* | ForEach-Object FullName
+          Get-ChildItem "$k\build" -Recurse -File -Include *.props, *.targets | Select-String -Pattern "MBB" | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
       - name: Build MwMdm (test-signed)
         run: msbuild drivers\MwMdm\MwMdm.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
       - name: Collect

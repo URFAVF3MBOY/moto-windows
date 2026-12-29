@@ -93,10 +93,10 @@ static void Save(PCWSTR Name, ULONG Value, BOOLEAN Flush)
 static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
 {
     MDM_DEVICE *D = Context;
-    return D->Ready && HwAt(Bytes, (unsigned)Length);
+    return D->Ready && HwAt(Bytes, (ULONG)Length);
 }
 
-static void AtReceive(void *Context, const unsigned char *Bytes, unsigned Length)
+static void AtReceive(void *Context, const unsigned char *Bytes, unsigned long Length)
 {
     MbimCoreAtReceive(&((MDM_DEVICE *)Context)->Mbim, Bytes, Length, NowMs());
 }
@@ -111,7 +111,7 @@ static const UCHAR *Announced(const UCHAR *P, ULONG Bytes)
     return NULL;
 }
 
-static void PacketArrived(void *Context, unsigned Channel, const unsigned char *Packet, unsigned Bytes)
+static void PacketArrived(void *Context, unsigned long Channel, const unsigned char *Packet, unsigned long Bytes)
 {
     MDM_DEVICE *D = Context;
     const UCHAR *Prefix = Announced(Packet, Bytes);
