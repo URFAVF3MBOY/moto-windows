@@ -916,6 +916,11 @@ static volatile LONG g_ClkHeatAdd;
 #define CLK_DEFAULT_MHZ  660
 static LONG ClkAllow(ULONG Mhz);
 static volatile LONG g_ClkVosel = -1;
+#define ECO_TICKS        6
+#define ECO_ROOM         78
+#define ECO_FULL         90
+static VOID EcoStep(LONG Busy, LONG64 Flips, ULONG64 Now);
+static volatile LONG g_EcoCap = ARRAY_SIZE(g_Opp) - 1, g_EcoUp;
 static KEVENT   g_ClkWake;
 static PETHREAD g_ClkThread;
 static volatile LONG g_ClkExit;
@@ -984,6 +989,49 @@ static BOOLEAN ClkGo(LONG Idx)
     KccbUnlock();
     return ok;
 }
+static VOID EcoStep(LONG Busy, LONG64 Flips, ULONG64 Now)
+{
+    static LONG   low = 8, ticks, sum, tryFrom = -1, good;
+    static LONG64 flips0;
+    static ULONG64 notBefore, wait = 100000000ull;
+    const LONG top = ARRAY_SIZE(g_Opp) - 1, idx = g_ClkIdx;
+    LONG avg, pics;
+    if (Busy < 20 && low < 8 && !g_ClkFixed) { low++; ticks = 0; return; }
+    if (Busy < 20 || g_ClkFixed || !g_ClkLimit) {
+        low = 8; ticks = 0; sum = 0; tryFrom = -1; good = 0;
+        if (g_EcoCap != top) InterlockedExchange(&g_EcoCap, top);
+        wait = 100000000ull;
+        return;
+    }
+    if (low == 8) notBefore = Now + 20000000ull;
+    low = 0;
+    if (Busy >= ECO_FULL && idx < top && g_EcoCap < top) {
+        if (tryFrom >= 0) { notBefore = Now + wait; if (wait < 3200000000ull) wait *= 2; }
+        else notBefore = Now + 30000000ull;
+        InterlockedExchange(&g_EcoCap, top);
+        ticks = 0; sum = 0; tryFrom = -1; good = 0;
+        return;
+    }
+    if (!ticks) { flips0 = Flips; sum = 0; }
+    else sum += Busy;
+    if (++ticks <= ECO_TICKS) return;
+    avg = sum / ECO_TICKS; pics = (LONG)(Flips - flips0); ticks = 0;
+    if (good && pics * 100 < good * 93) {
+        if (tryFrom >= 0) {
+            InterlockedExchange(&g_EcoCap, tryFrom);
+            notBefore = Now + wait; if (wait < 3200000000ull) wait *= 2;
+        } else InterlockedExchange(&g_EcoCap, top);
+        InterlockedExchange(&g_EcoUp, 1);
+        tryFrom = -1; good = 0;
+        return;
+    }
+    tryFrom = -1;
+    if (pics > good) good = pics;
+    if (idx > 0 && Now >= notBefore && avg * g_Opp[idx].Mhz <= ECO_ROOM * g_Opp[idx - 1].Mhz) {
+        tryFrom = idx; good = pics;
+        InterlockedExchange(&g_EcoCap, idx - 1);
+    }
+}
 static VOID ClkThread(PVOID Ctx)
 {
     LONG64 was = 0;
@@ -1016,7 +1064,9 @@ static VOID ClkThread(PVOID Ctx)
         } else coolT = now;
         if (g_ClkLimit > max) g_ClkLimit = max;
         if (busy >= 20) idleT = now;
-        want = g_ClkFixed || busy >= 45 ? g_ClkLimit : now - idleT > 20000000ull ? 0 : min(idx, g_ClkLimit);
+        EcoStep(busy, g_MwStats[MW_STAT_FLIPS], now);
+        want = g_ClkFixed || busy >= 45 || InterlockedExchange(&g_EcoUp, 0) ? g_ClkLimit : now - idleT > 20000000ull ? 0 : min(idx, g_ClkLimit);
+        if (!g_ClkFixed && want > g_EcoCap) want = g_EcoCap;
         if (want != idx && g_Powered) ClkGo(want);
         t.QuadPart = -10000ll * CLK_TICK_MS;
         KeWaitForSingleObject(&g_ClkWake, Executive, KernelMode, FALSE, g_ClkMax || g_ClkIdx ? &t : NULL);
