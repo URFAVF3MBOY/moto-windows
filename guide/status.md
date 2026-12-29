@@ -23,7 +23,7 @@
 - [x] Display
 - [x] Dual boot with Android
 - [N/A] Flashlight, somehow broke this too
-- [x] GPU (phone gets hot in games, cause not known, no 32-bit programs)
+- [x] GPU (phone gets hot in games, no 32-bit programs)
 - [x] LTE (data only, only tested on Verizon's network)
 - [ ] SMS
 - [x] microSD
