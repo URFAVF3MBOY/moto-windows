@@ -58,7 +58,7 @@ static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
 static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
 static volatile LONG gCapIx[NDOM];
-static ULONG gStretch = 4000, gStretchMhz = 1500;
+static ULONG gStretch = 4000, gStretchMhz = 1200, gStretchBig = 700;
 static ULONG gBoostMhz = 1550;
 static volatile LONG64 gBoostUntil;
 static volatile LONG gBoosts;
@@ -675,7 +675,7 @@ static VOID OwnThread(PVOID Ctx)
                 if (Goal == 0) Us = 0, Goal = 1;
                 if (Us > 100000) Us = 100000;
                 M = (ULONG)((ULONGLONG)D->Mhz[D->Index] * Us / Goal);
-                if (M > gStretchMhz) M = gStretchMhz;
+                if (M > (d ? gStretchBig : gStretchMhz)) M = d ? gStretchBig : gStretchMhz;
                 if (Want < M) Want = M;
             }
             if (Want < gBoostMhz && (LONG64)KeQueryInterruptTime() < gBoostUntil) Want = gBoostMhz;
@@ -722,6 +722,7 @@ static VOID ReadOwn(HANDLE K)
     ReadParam(K, L"WarmMhz", &gWarmMhz);
     ReadParam(K, L"StretchUs", &gStretch);
     ReadParam(K, L"StretchMhz", &gStretchMhz);
+    ReadParam(K, L"StretchBigMhz", &gStretchBig);
     ReadParam(K, L"BoostMhz", &gBoostMhz);
     if (Ms >= 5 && Ms <= 1000) gOwnMs = Ms;
     if (Room >= 100 && Room <= 300) gOwnRoom = Room;
