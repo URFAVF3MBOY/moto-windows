@@ -30,6 +30,7 @@ typedef struct _CPU {
     ULONG   Dom;
     BOOLEAN Registered;
     volatile LONG64 IdleSum, IdleSince;
+    volatile LONG64 BusySince, Longest;
 } CPU;
 
 static DOM gDom[NDOM] = {
@@ -57,10 +58,12 @@ static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
 static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
 static volatile LONG gCapIx[NDOM];
+static ULONG gStretch = 4000, gStretchMhz = 1500;
 static volatile LONG gOwnRuns;
 static volatile LONG gUtil[NDOM];
 static volatile LONG64 gSamples;
-static UNICODE_STRING gStatusKey;
+static UNICODE_STRING gStatusKey, gParamKey;
+static VOID ReadOwn(HANDLE K);
 
 static ULONG Rd(volatile PUCHAR B, ULONG Off) { return READ_REGISTER_ULONG((volatile ULONG *)(B + Off)); }
 static VOID  Wr(volatile PUCHAR B, ULONG Off, ULONG V) { WRITE_REGISTER_ULONG((volatile ULONG *)(B + Off), V); }
@@ -306,12 +309,14 @@ static BOOLEAN ProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             return TRUE;
         }
         C->IdleSince = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (C->BusySince && C->IdleSince - C->BusySince > C->Longest) C->Longest = C->IdleSince - C->BusySince;
         __dsb(_ARM64_BARRIER_SY);
         __wfi();
         {
             LONG64 Since = C->IdleSince;
             C->IdleSince = 0;
-            C->IdleSum += KeQueryPerformanceCounter(NULL).QuadPart - Since;
+            C->BusySince = KeQueryPerformanceCounter(NULL).QuadPart;
+            C->IdleSum += C->BusySince - Since;
         }
         InterlockedIncrement64(&gIdle);
         P->Status = STATUS_SUCCESS;
@@ -452,6 +457,13 @@ static VOID StatusThread(PVOID Ctx)
     LARGE_INTEGER Wait;
     UNREFERENCED_PARAMETER(Ctx);
     for (ULONG n = 0;; n++) {
+        OBJECT_ATTRIBUTES Oa;
+        HANDLE K;
+        InitializeObjectAttributes(&Oa, &gParamKey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&K, KEY_QUERY_VALUE, &Oa))) {
+            ReadOwn(K);
+            ZwClose(K);
+        }
         WriteStatus();
         Wait.QuadPart = n < 120 ? -10000000LL : -50000000LL;
         KeDelayExecutionThread(KernelMode, FALSE, &Wait);
@@ -583,11 +595,20 @@ static VOID OwnThread(PVOID Ctx)
         Freq = F.QuadPart;
     }
     for (ULONG c = 0; c < NCPU; c++) Was[c] = IdleOf(&gCpu[c], T0);
-    InterlockedExchange(&gOwnRuns, 1);
     for (;;) {
+        InterlockedExchange(&gOwnRuns, gOwn != 0);
+        Wait.QuadPart = -(LONGLONG)gOwnMs * 10000;
         KeDelayExecutionThread(KernelMode, FALSE, &Wait);
         T = KeQueryPerformanceCounter(NULL).QuadPart;
         if (T <= T0) continue;
+        if (gOwn == 0) {
+            for (ULONG c = 0; c < NCPU; c++) Was[c] = IdleOf(&gCpu[c], T);
+            for (ULONG d = 0; d < NDOM; d++) {
+                if (gWant[d]) SetIndex(&gDom[d], PickIndex(&gDom[d], gLo[d], gHi[d], gWant[d]));
+            }
+            T0 = T;
+            continue;
+        }
         if (T - HeatAt >= Freq / 2) {
             HeatAt = T;
             HeatCap();
@@ -595,6 +616,7 @@ static VOID OwnThread(PVOID Ctx)
         for (ULONG d = 0; d < NDOM; d++) {
             DOM *D = &gDom[d];
             ULONG Max = 0, I, Want, Hi = (ULONG)gHi[d];
+            LONG64 Long = 0;
             for (ULONG c = D->FirstCpu; c < D->FirstCpu + D->Members; c++) {
                 LONG64 Now = IdleOf(&gCpu[c], T), Idle = Now - Was[c];
                 ULONG B;
@@ -602,6 +624,9 @@ static VOID OwnThread(PVOID Ctx)
                 if (Idle < 0) Idle = 0;
                 B = Idle >= T - T0 ? 0 : (ULONG)(100 - Idle * 100 / (T - T0));
                 if (B > Max) Max = B;
+                Now = InterlockedExchange64(&gCpu[c].Longest, 0);
+                if (gCpu[c].IdleSince == 0 && gCpu[c].BusySince && T - gCpu[c].BusySince > Now) Now = T - gCpu[c].BusySince;
+                if (Now > Long) Long = Now;
             }
             gUtil[d] = (LONG)Max;
             if (Hi < D->Mhz[D->Count - 1] || Hi > D->Mhz[0]) Hi = D->Mhz[0];
@@ -613,6 +638,14 @@ static VOID OwnThread(PVOID Ctx)
             }
             Want = Avg[d] * gOwnRoom / 1600;
             if (Max >= 95 && Want < D->Mhz[D->Index] * 3 / 2) Want = D->Mhz[D->Index] * 3 / 2;
+            {
+                ULONG Goal = gStretch, Us = (ULONG)(Long * 1000000 / Freq), M;
+                if (Goal == 0) Us = 0, Goal = 1;
+                if (Us > 100000) Us = 100000;
+                M = (ULONG)((ULONGLONG)D->Mhz[D->Index] * Us / Goal);
+                if (M > gStretchMhz) M = gStretchMhz;
+                if (Want < M) Want = M;
+            }
             I = PickIndex(D, D->Mhz[D->Count - 1], Hi, Want);
             if (I < (ULONG)D->Index || D->Mhz[D->Index] > Hi) {
                 SetIndex(D, I);
@@ -642,6 +675,23 @@ static VOID ReadParam(HANDLE K, PCWSTR Name, ULONG *Out)
         ((PKEY_VALUE_PARTIAL_INFORMATION)Buf)->Type == REG_DWORD) {
         *Out = *(ULONG *)((PKEY_VALUE_PARTIAL_INFORMATION)Buf)->Data;
     }
+}
+
+static VOID ReadOwn(HANDLE K)
+{
+    ULONG Ms = gOwnMs, Room = gOwnRoom, Down = gOwnDown;
+    ReadParam(K, L"Own", &gOwn);
+    ReadParam(K, L"OwnMs", &Ms);
+    ReadParam(K, L"OwnRoomPct", &Room);
+    ReadParam(K, L"OwnDownSamples", &Down);
+    ReadParam(K, L"WarmC", &gWarm);
+    ReadParam(K, L"CoolC", &gCool);
+    ReadParam(K, L"WarmMhz", &gWarmMhz);
+    ReadParam(K, L"StretchUs", &gStretch);
+    ReadParam(K, L"StretchMhz", &gStretchMhz);
+    if (Ms >= 5 && Ms <= 1000) gOwnMs = Ms;
+    if (Room >= 100 && Room <= 300) gOwnRoom = Room;
+    if (Down >= 1 && Down <= 100) gOwnDown = Down;
 }
 
 static NTSTATUS Done(PUNICODE_STRING RegPath, ULONG Step, NTSTATUS St)
@@ -682,6 +732,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     RtlCopyUnicodeString(&gStatusKey, RegistryPath);
     RtlAppendUnicodeToString(&gStatusKey, L"\\Status");
+    gParamKey.MaximumLength = RegistryPath->Length + sizeof(L"\\Parameters");
+    gParamKey.Buffer = ExAllocatePoolWithTag(NonPagedPoolNx, gParamKey.MaximumLength, TAG);
+    if (gParamKey.Buffer == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyUnicodeString(&gParamKey, RegistryPath);
+    RtlAppendUnicodeToString(&gParamKey, L"\\Parameters");
 
     Pa.QuadPart = CSRAM_PA;
     gCsram = MmMapIoSpaceEx(Pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
@@ -714,16 +771,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             ReadParam(K, L"IntervalMs", &gGovMs);
             ReadParam(K, L"HeadroomPct", &gHeadroom);
             ReadParam(K, L"DownSamples", &gDownSamples);
-            ReadParam(K, L"Own", &gOwn);
-            ReadParam(K, L"OwnMs", &gOwnMs);
-            ReadParam(K, L"WarmC", &gWarm);
-            ReadParam(K, L"CoolC", &gCool);
-            ReadParam(K, L"WarmMhz", &gWarmMhz);
-            ReadParam(K, L"OwnRoomPct", &gOwnRoom);
-            ReadParam(K, L"OwnDownSamples", &gOwnDown);
-            if (gOwnMs < 5 || gOwnMs > 1000) gOwnMs = 20;
-            if (gOwnRoom < 100 || gOwnRoom > 300) gOwnRoom = 125;
-            if (gOwnDown == 0 || gOwnDown > 100) gOwnDown = 2;
+            ReadOwn(K);
             if (gGovMs < 10 || gGovMs > 1000) gGovMs = 50;
             if (gHeadroom < 100 || gHeadroom > 300) gHeadroom = 125;
             if (gDownSamples == 0 || gDownSamples > 100) gDownSamples = 4;
