@@ -8,7 +8,7 @@ __declspec(dllimport) U64 MmGetPhysicalAddress(PVOID p);
 #define CH   16
 typedef struct { USHORT a; U8 k, w; ULONG v, keep; } DPR;
 #include "dptab.h"
-static volatile U8 *Dp[2]; static volatile ULONG *Pit, *Bat, *Frg, *Drb; static U64 PitP, BatP, FrgP, DrbP; static volatile U8 *Rb[2 * CH]; static U64 Rp[2 * CH]; static volatile U8 *Sb[SP]; static U64 SbP[SP];
+static volatile U8 *Dp[2], *Rst; static volatile ULONG *Pit, *Bat, *Frg, *Drb; static U64 PitP, BatP, FrgP, DrbP; static volatile U8 *Rb[2 * CH]; static U64 Rp[2 * CH]; static volatile U8 *Sb[SP]; static U64 SbP[SP];
 static ULONG Strange, PitAt, DrbAt, DpOn, DpIn, DpOut, DpLost; static USHORT BatB[BATS], FrgB[BATS]; static ULONG BatW, FrgW, BatR, FrgR, LastF;
 static volatile void *dpmem(ULONG n, U64 *pa) { volatile ULONG *p = MmAllocateContiguousMemorySpecifyCache(n, 0, 0xFFFFFFFFFull, 0, 0); ULONG i; if (!p) return 0; for (i = 0; i < n / 4; i++) p[i] = 0; *pa = MmGetPhysicalAddress((PVOID)p); return p; }
 static void dpfree(void)
@@ -49,10 +49,12 @@ static int dpalloc(void)
     for (i = 0; i < BATS; i++) BatB[i] = FrgB[i] = NOB; BatW = FrgW = 0; for (i = 0; i < CH * 32; i++) lay(0, (ULONG)i); for (i = 0; i < CH * 16; i++) lay(1, (ULONG)i); BatR = FrgR = 0; LastF = NOB;
     __dsb(15); return 1;
 }
+static void dpreset(void) { W(Ifr, 0x208, R(Ifr, 0x208) & ~0x8000u); ms(1); W(Rst, 0xF50, 0x400000); ms(1); W(Ifr, 0x130, 1); ms(1); W(Ifr, 0x134, 1); ms(1); W(Rst, 0xF54, 0x400000); ms(1); W(Ifr, 0x208, R(Ifr, 0x208) | 0x8000); ms(1); }
 static int dpstart(void)
 {
     ULONG i, hi = 0; if ((R(Top, 0xB0) & 0x8000) || !(R(Ifr, 0x208) & 0x8000) || R(Ifr, 0x90) | R(Ifr, 0x94) | R(Ifr, 0xAC) | R(Ifr, 0xC8) | R(Ifr, 0xD8) | R(Ifr, 0xE8)) { S("data block clocks are off, left alone\r\n"); return 0; }
     if (!dpalloc()) { S("no memory for the data block\r\n"); dpfree(); return 0; }
+    dpreset(); V("send place", R(Dp[0], 0xD70)); V("receive place", R(Dp[0], 0xC60));
     for (i = 0; i < sizeof(Tab) / sizeof(Tab[0]); i++) {
         const DPR *r = Tab + i; volatile U8 *b = Dp[r->w]; ULONG v = r->v; U64 p = 0;
         if (r->k == 2) { if (!dpwait(r->w, r->a, r->v, 0)) { V("stopped at step", i); return 0; } continue; }
@@ -69,7 +71,7 @@ static void dpstop(void)
 {
     int ok = 1; if (!Pit) return; if (!DpOn) { Pit = 0; return; } DpOn = 0; W(Dp[1], 0x1C, R(Dp[1], 0x1C) & ~0xF00u); ok &= dpwait(0, 0x88, 1u << 11, 1u << 11);
     W(Dp[0], 0x10C, R(Dp[0], 0x10C) & ~0x10000u); W(Dp[0], 0x100, 0x80000000); dpwait(0, 0x100, 0x80000000, 0); ok &= dpwait(0, 0x1B4, 1u << 23, 1u << 23);
-    W(Ifr, 0x208, R(Ifr, 0x208) & ~0x8000u); ms(1); W(Dp[1], 0xF50, 0x400000); ms(1); W(Ifr, 0x130, 1); ms(1); W(Ifr, 0x134, 1); ms(1); W(Dp[1], 0xF54, 0x400000); ms(1); W(Ifr, 0x208, R(Ifr, 0x208) | 0x8000);
+    dpreset();
     V("data block stopped, idle", (ULONG)ok); V("  packets in", DpIn); V("  packets out", DpOut); V("  lost", DpLost); Pit = 0;
 }
 static ULONG used(void) { return (DrbAt + DRBS - (R(Dp[0], 0xD70) >> 17) % DRBS) % DRBS; }
