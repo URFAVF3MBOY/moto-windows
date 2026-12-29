@@ -41,8 +41,8 @@ typedef struct {
 typedef struct {
   GPU_BLOCK               Main, Cfg, Pt;
   IMG_UINT32              Next;
-  IMG_UINT32              FreeOff[128], FreeLen[128], NFree;
-  IMG_UINT32              HoldOff[64], HoldLen[64], NHold, HoldNext;
+  IMG_UINT32              FreeOff[512], FreeLen[512], NFree;
+  IMG_UINT32              HoldOff[2048], HoldLen[2048], NHold, HoldNext, HoldBytes, Early;
   RGX_FW_LAYOUT_ENTRY     Layout[GPU_FW_MAX_LAYOUT];
   IMG_UINT32              NumLayout;
   IMG_UINT32              Off[4];
@@ -91,8 +91,12 @@ GpuFwAddrCached (IMG_UINT32 Off)
   return (Off + RGXFW_SEGMMU_DATA_BASE_ADDRESS) | RGXFW_SEGMMU_DATA_META_CACHED | RGXFW_SEGMMU_DATA_VIVT_SLC_CACHED;
 }
 
+STATIC BOOLEAN GpuFwUnhold (GPU_FW *Fw);
+STATIC UINT32 mGpuFwHold = 2048;
+STATIC UINT32 mGpuFwSettle;
+
 STATIC IMG_UINT32
-GpuFwAlloc (GPU_FW *Fw, IMG_UINT32 Size, IMG_UINT32 Align, void **Cpu)
+GpuFwTake (GPU_FW *Fw, IMG_UINT32 Size, IMG_UINT32 Align)
 {
   IMG_UINT32 Off = 0, i;
 
@@ -103,7 +107,7 @@ GpuFwAlloc (GPU_FW *Fw, IMG_UINT32 Size, IMG_UINT32 Align, void **Cpu)
       continue;
     }
     Off = A;
-    if (A > Start && A + Size < End && Fw->NFree < 128) {
+    if (A > Start && A + Size < End && Fw->NFree < 512) {
       for (IMG_UINT32 j = Fw->NFree; j > i + 1; j--) {
         Fw->FreeOff[j] = Fw->FreeOff[j - 1];
         Fw->FreeLen[j] = Fw->FreeLen[j - 1];
@@ -128,10 +132,24 @@ GpuFwAlloc (GPU_FW *Fw, IMG_UINT32 Size, IMG_UINT32 Align, void **Cpu)
   if (Off == 0) {
     Off = (Fw->Next + Align - 1) & ~(Align - 1);
     if (Off + Size > Fw->Main.Size || Off == 0) {
-      GPU_LOG (("MwGpu: firmware heap full (%x + %x)\n", Off, Size));
       return 0;
     }
     Fw->Next = Off + Size;
+  }
+  return Off;
+}
+
+STATIC IMG_UINT32
+GpuFwAlloc (GPU_FW *Fw, IMG_UINT32 Size, IMG_UINT32 Align, void **Cpu)
+{
+  IMG_UINT32 Off;
+
+  Size = (Size + 63u) & ~63u;
+  while ((Off = GpuFwTake (Fw, Size, Align)) == 0) {
+    if (!GpuFwUnhold (Fw)) {
+      GPU_LOG (("MwGpu: firmware heap full (%x)\n", Size));
+      return 0;
+    }
   }
   GPU_MEMSET (Fw->Main.Va + Off, 0, Size);
   if (Cpu != NULL) {
@@ -168,7 +186,7 @@ GpuFwFreeNow (GPU_FW *Fw, IMG_UINT32 Off, IMG_UINT32 Size)
     Fw->FreeLen[i] += Size;
     return;
   }
-  if (Fw->NFree == 128) {
+  if (Fw->NFree == 512) {
     GPU_LOG (("MwGpu: firmware heap free list full, %x bytes at %x lost\n", Size, Off));
     return;
   }
@@ -181,23 +199,38 @@ GpuFwFreeNow (GPU_FW *Fw, IMG_UINT32 Off, IMG_UINT32 Size)
   Fw->NFree++;
 }
 
-STATIC VOID
-GpuFwFree (GPU_FW *Fw, IMG_UINT32 Off, IMG_UINT32 Size)
+STATIC BOOLEAN
+GpuFwUnhold (GPU_FW *Fw)
 {
   IMG_UINT32 k;
 
+  if (Fw->NHold == 0) {
+    return FALSE;
+  }
+  k = (Fw->HoldNext + 2048 - Fw->NHold) % 2048;
+  Fw->NHold--;
+  Fw->HoldBytes -= Fw->HoldLen[k];
+  GpuFwFreeNow (Fw, Fw->HoldOff[k], Fw->HoldLen[k]);
+  if (Fw->NHold < 64 && ++Fw->Early <= 5) {
+    GPU_LOG (("MwGpu: firmware heap short: a range is used again after %u frees\n", Fw->NHold + 1));
+  }
+  return TRUE;
+}
+
+STATIC VOID
+GpuFwFree (GPU_FW *Fw, IMG_UINT32 Off, IMG_UINT32 Size)
+{
   if (Off == 0 || Size == 0) {
     return;
   }
-  k = Fw->HoldNext;
-  if (Fw->NHold == 64) {
-    GpuFwFreeNow (Fw, Fw->HoldOff[k], Fw->HoldLen[k]);
-  } else {
-    Fw->NHold++;
+  while (Fw->NHold != 0 && Fw->NHold >= mGpuFwHold) {
+    GpuFwUnhold (Fw);
   }
-  Fw->HoldOff[k] = Off;
-  Fw->HoldLen[k] = Size;
-  Fw->HoldNext = (k + 1) % 64;
+  Fw->HoldOff[Fw->HoldNext] = Off;
+  Fw->HoldLen[Fw->HoldNext] = Size;
+  Fw->HoldNext = (Fw->HoldNext + 1) % 2048;
+  Fw->HoldBytes += Size;
+  Fw->NHold++;
 }
 
 STATIC VOID
@@ -1167,6 +1200,20 @@ GpuFwCleanup (GPU_FW *Fw, RGXFWIF_CLEANUP_TYPE Type, IMG_UINT32 Addr)
   for (Try = 0; Try < 200 && !Fw->Dead; Try++) {
     if (!GpuFwJobsIdle ()) {
       return FALSE;
+    }
+    if (mGpuFwSettle & 2) {
+      return FALSE;
+    }
+    if (mGpuFwSettle & 1) {
+      for (UINT32 Us = 0; Us < 2000 && GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS) != 0; Us += 10) {
+        GPU_STALL (10);
+      }
+      GPU_STALL (100);
+      GPU_MEMSET (&Cmd, 0, sizeof (Cmd));
+      Cmd.eCmdType = RGXFWIF_KCCB_CMD_HEALTH_CHECK;
+      if ((Slot = GpuFwSendCmd (Fw, &Cmd)) != ~0u) {
+        GpuFwWaitCmd (Fw, Slot, FALSE, 100, NULL);
+      }
     }
     GPU_MEMSET (&Cmd, 0, sizeof (Cmd));
     Cmd.eCmdType = RGXFWIF_KCCB_CMD_CLEANUP;
