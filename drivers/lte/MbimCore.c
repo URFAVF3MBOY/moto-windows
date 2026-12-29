@@ -2398,7 +2398,10 @@ static void ParseSignal(MBIM_CORE *C, const char *Body, size_t Len) {
   }
   C->Rssi = VALUE_UNKNOWN;
   C->ErrorRate = VALUE_UNKNOWN;
-  if (FieldI32(&F[(Act & 0xFCU) != 0 ? 3 : 2], &Power) && Power != 1) {
+  if (Act >= 0x1000U && FieldI32(&F[6], &Power) && Power < 0) {
+    Power = (Power / 4 + 138) * 31 / 50;
+    C->Rssi = Power <= 0 ? 0U : Power >= 31 ? 31U : (uint32_t)Power;
+  } else if (FieldI32(&F[(Act & 0xFCU) != 0 ? 3 : 2], &Power) && Power != 1) {
     Power = (Power < 0 ? -((3 - Power) / 4) : Power / 4) + 113;
     C->Rssi = Power <= 0 ? 0U : Power >= 62 ? 31U : (uint32_t)Power / 2U;
   }

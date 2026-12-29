@@ -84,6 +84,19 @@ jobs:
           print("patched UnableToBoot -> EfiResetWarm")
           PY
 
+      - name: Patch Silicium (installed memory rounded to the nearest GB)
+        run: |
+          python3 - <<'PY'
+          p = "silicium/Silicon/Silicium/SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTable.c"
+          s = open(p).read()
+          a = "MemorySize = ALIGN_VALUE (MemorySize, SIZE_1GB);"
+          b = "MemorySize = ((MemorySize + SIZE_512MB) / SIZE_1GB) * SIZE_1GB;"
+          if b not in s:
+              assert s.count(a) == 1, "upstream changed"
+              open(p, "w").write(s.replace(a, b))
+          print("ok")
+          PY
+
       - name: Compile cancunn SSDTs
         run: |
           command -v iasl >/dev/null || sudo apt-get install -y --no-install-recommends acpica-tools
