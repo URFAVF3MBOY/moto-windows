@@ -396,7 +396,7 @@ jobs:
           $i = $c.IndexOf("`nDrvSwapBuffers(HDC hdc)")
           $j = if ($i -ge 0) { $c.IndexOf($o, $i) } else { -1 }
           if ($j -lt 0 -or $j - $i -gt 400) { throw "stw_framebuffer.c: DrvSwapBuffers" }
-          $c = $c.Substring(0, $j) + "   mw_swap_seen();`n   BOOL shown = stw_framebuffer_swap_locked(hdc, fb);`n   if (shown)`n      mw_pace();`n   return shown;`n}" + $c.Substring($j + $o.Length)
+          $c = $c.Substring(0, $j) + "   mw_swap_seen(_ReturnAddress());`n   BOOL shown = stw_framebuffer_swap_locked(hdc, fb);`n   if (shown)`n      mw_pace();`n   return shown;`n}" + $c.Substring($j + $o.Length)
           $a = "`n#include `"stw_ext_interop.h`""
           if (-not $c.Contains($a)) { $a = "`n#include `"stw_framebuffer.h`"" }
           $c = Once $c $a 1 "stw_framebuffer.c"

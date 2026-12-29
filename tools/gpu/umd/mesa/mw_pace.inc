@@ -161,35 +161,34 @@ mw_pace(void)
    }
 }
 
-static char *mw_swap_from;
+void *_ReturnAddress(void);
+#pragma intrinsic(_ReturnAddress)
+#define MW_CODE(p) ((ULONG64)(ULONG_PTR)(p) & 0x7fffffffffffull)
+static ULONG64 mw_swap_from;
 
-static __declspec(noinline) void
-mw_swap_seen(void)
+static void
+mw_swap_seen(void *from)
 {
-   static int off = -1;
-   void *f[4];
-   HMODULE gl = GetModuleHandleA("opengl32.dll"), m;
-   if (off < 0)
-      off = GetEnvironmentVariableA("MW_SWAPWAIT", NULL, 0) != 0;
-   if (off || mw_swap_from || !gl)
+   HMODULE m;
+   if (mw_swap_from)
       return;
-   for (int i = 0, n = CaptureStackBackTrace(1, 4, f, NULL); i < n; i++) {
-      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (char *)f[i], &m) && m == gl) {
-         mw_swap_from = (char *)f[i];
-         return;
-      }
-   }
+   from = (void *)(ULONG_PTR)MW_CODE(from);
+   mw_swap_from = 1;
+   if (!GetEnvironmentVariableA("MW_SWAPWAIT", NULL, 0) &&
+       GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (char *)from, &m) &&
+       m == GetModuleHandleA("opengl32.dll"))
+      mw_swap_from = MW_CODE(from);
 }
 
 int mw_swap_finish(void);
-__declspec(noinline) int
+int
 mw_swap_finish(void)
 {
-   void *f[5];
-   if (!mw_swap_from)
+   void *f[6];
+   if (mw_swap_from <= 1)
       return 0;
-   for (int i = 0, n = CaptureStackBackTrace(1, 5, f, NULL); i < n; i++)
-      if ((char *)f[i] < mw_swap_from && (char *)f[i] > mw_swap_from - 0x80)
+   for (int i = 0, n = CaptureStackBackTrace(0, 6, f, NULL); i < n; i++)
+      if (MW_CODE(f[i]) < mw_swap_from && MW_CODE(f[i]) > mw_swap_from - 0x80)
          return 1;
    return 0;
 }
