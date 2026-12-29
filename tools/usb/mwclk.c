@@ -4,7 +4,7 @@
 #include <d3dkmthk.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../drivers/MwGpuKmd/MwUapi.h"
+#include "../../drivers/gpu/MwUapi.h"
 #pragma comment(lib, "gdi32.lib")
 
 int main(int argc, char **argv)

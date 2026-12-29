@@ -15,8 +15,8 @@ if (-not $Sys) {
     $dl = Join-Path $root "build-out\usb\ci"
     Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue
     $run = gh run list --workflow build-usbio.yml --status success -L 1 --json databaseId --jq ".[0].databaseId"
-    gh run download $run -n MwUsbIo-arm64 -D $dl
-    $Sys = Join-Path $dl "MwUsbIo.sys"
+    gh run download $run -n usbio-arm64 -D $dl
+    $Sys = Join-Path $dl "usbio.sys"
 }
 if (-not (Test-Path $Sys)) { throw "no $Sys" }
 
@@ -32,14 +32,14 @@ $used = (Get-PSDrive -PSProvider FileSystem).Name
 $L = [char[]](80..90) | ForEach-Object { [string]$_ } | Where-Object { $used -notcontains $_ } | Select-Object -First 1
 Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber 3 -AccessPath "${L}:\"
 try {
-    $drv = "${L}:\Windows\System32\drivers\MwUsbIo.sys"
+    $drv = "${L}:\Windows\System32\drivers\usbio.sys"
     if (Test-Path $drv) { takeown /f $drv /a | Out-Null; icacls $drv /grant "*S-1-5-32-544:F" | Out-Null }
     Copy-Item $Sys $drv -Force
     New-Item -ItemType Directory -Force "${L}:\mwgpu\logs" | Out-Null
     Copy-Item $exe "${L}:\mwgpu\mwusbd.exe" -Force
     Copy-Item (Join-Path (Split-Path $exe) "mwagent.exe") "${L}:\mwgpu\mwagent.exe" -Force
     Copy-Item (Join-Path (Split-Path $exe) "mwvnc.exe") "${L}:\mwgpu\mwvnc.exe" -Force
-    "copied MwUsbIo.sys, mwusbd.exe, mwagent.exe, mwvnc.exe"
+    "copied usbio.sys, mwusbd.exe, mwagent.exe, mwvnc.exe"
     New-Item -ItemType Directory -Force $bakdir | Out-Null
     $cfg = "${L}:\Windows\System32\config"
     foreach ($h in "SYSTEM", "SOFTWARE") {

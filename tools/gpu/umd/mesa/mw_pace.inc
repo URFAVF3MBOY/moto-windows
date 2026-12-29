@@ -43,7 +43,7 @@ mw_pace_on(void)
       DWORD v = 1, n = sizeof v;
       if (GetEnvironmentVariableA("MW_PACE", e, sizeof e))
          v = e[0] != '0';
-      else if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\MwGpuKmd", "MwPace", RRF_RT_REG_DWORD, NULL, &v, &n))
+      else if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "MwPace", RRF_RT_REG_DWORD, NULL, &v, &n))
          v = 1;
       on = v != 0;
    }

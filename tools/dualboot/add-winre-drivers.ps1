@@ -39,8 +39,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "mount failed" }
     $ok = $false
     try {
-        Copy-Item $Touch "$mnt\Windows\System32\drivers\MwTouch.sys" -Force
-        Copy-Item $Ufs "$mnt\Windows\System32\drivers\MwUfs.sys" -Force
+        Copy-Item $Touch "$mnt\Windows\System32\drivers\touch.sys" -Force
+        Copy-Item $Ufs "$mnt\Windows\System32\drivers\ufs.sys" -Force
         $hive = "$mnt\Windows\System32\config\SYSTEM"
         Copy-Item $hive "$work\SYSTEM.orig"
         python $offreg "$work\SYSTEM.orig" "$work\SYSTEM.new"

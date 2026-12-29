@@ -117,7 +117,7 @@ SdPmifWait (UINT32 State)
     }
     SD_STALL (1);
   }
-  SD_LOG (("MwSd: PMIF timeout (sta %08x, want %u)\n", SD_R32 (SD_PMIF_STA), State));
+  SD_LOG (("sdcard: PMIF timeout (sta %08x, want %u)\n", SD_R32 (SD_PMIF_STA), State));
   return FALSE;
 }
 
@@ -166,14 +166,14 @@ VOID
 SdLogState (UINT32 Step)
 {
 #ifndef SD_NO_PMIC
-  SD_LOG (("MwSd: [%u] VMCH en %02x eint %02x sts %02x vosel %02x | VMC en %02x sts %02x vosel %02x\n", Step,
+  SD_LOG (("sdcard: [%u] VMCH en %02x eint %02x sts %02x vosel %02x | VMC en %02x sts %02x vosel %02x\n", Step,
     (UINT32)SdPmicRead (MT6369_VMCH_CON0), (UINT32)SdPmicRead (MT6369_VMCH_EINT), (UINT32)SdPmicRead (MT6369_VMCH_STS),
     (UINT32)SdPmicRead (MT6369_VMCH_VOSEL), (UINT32)SdPmicRead (MT6369_VMC_CON0), (UINT32)SdPmicRead (MT6369_VMC_STS),
     (UINT32)SdPmicRead (MT6369_VMC_VOSEL)));
 #endif
-  SD_LOG (("MwSd: [%u] CLK_CFG_5 %08x PERAO1 %08x GPIO_MODE10 %08x GPIO_DIN0 %08x\n", Step,
+  SD_LOG (("sdcard: [%u] CLK_CFG_5 %08x PERAO1 %08x GPIO_MODE10 %08x GPIO_DIN0 %08x\n", Step,
     SD_R32 (SD_TOPCKGEN + 0x60), SD_R32 (SD_PERI_AO + 0x14), SD_R32 (SD_GPIO + 0x3A0), SD_R32 (SD_GPIO + 0x200)));
-  SD_LOG (("MwSd: [%u] MSDC CFG %08x PS %08x INT %08x SDC_CFG %08x STS %08x PATCH %08x %08x %08x TOP %08x %08x\n",
+  SD_LOG (("sdcard: [%u] MSDC CFG %08x PS %08x INT %08x SDC_CFG %08x STS %08x PATCH %08x %08x %08x TOP %08x %08x\n",
     Step, SdR (MSDC_CFG), SdR (MSDC_PS), SdR (MSDC_INT), SdR (SDC_CFG), SdR (SDC_STS), SdR (MSDC_PATCH0),
     SdR (MSDC_PATCH1), SdR (MSDC_PATCH2), SD_R32 (SD_TOP + TOP_CONTROL), SD_R32 (SD_TOP + TOP_CMD)));
 }
@@ -303,7 +303,7 @@ SdCmd (UINT32 Op, UINT32 Arg, UINT32 Rsp, UINT32 Extra, UINT32 *Resp)
 {
   UINT32 Busy = (Extra != 0) ? (STS_SDCBUSY | STS_CMDBUSY) : STS_CMDBUSY;
   if (!SdWaitClear (SDC_STS, Busy, 100000)) {
-    SD_LOG (("MwSd: CMD%u: controller busy (STS %08x)\n", Op, SdR (SDC_STS)));
+    SD_LOG (("sdcard: CMD%u: controller busy (STS %08x)\n", Op, SdR (SDC_STS)));
     return SD_ETIMEOUT;
   }
   SdW (MSDC_INT, SdR (MSDC_INT));
@@ -326,7 +326,7 @@ SdCmd (UINT32 Op, UINT32 Arg, UINT32 Rsp, UINT32 Extra, UINT32 *Resp)
     return SD_ECRC;
   }
   if ((Int & (INT_CMDRDY | INT_RSPCRCERR)) == 0) {
-    SD_LOG (("MwSd: CMD%u: no completion (INT %08x)\n", Op, Int));
+    SD_LOG (("sdcard: CMD%u: no completion (INT %08x)\n", Op, Int));
     return SD_ETIMEOUT;
   }
   if (Resp != 0) {
@@ -394,12 +394,12 @@ SdInit (BOOLEAN PowerCycle)
   SD_STALL (1000);
   SdClr (MSDC_CFG, CFG_CKPDN);
   SdLogState (1);
-  SD_LOG (("MwSd: card detect pin says %u, bus clock %u Hz\n", (UINT32)mSd.Present, mSd.ClockHz));
+  SD_LOG (("sdcard: card detect pin says %u, bus clock %u Hz\n", (UINT32)mSd.Present, mSd.ClockHz));
 
   SdCmd (0, 0, RSP_NONE, 0, 0);
   SD_STALL (1000);
   St = SdCmd (8, 0x1AA, RSP_R1, 0, R);
-  SD_LOG (("MwSd: CMD8 st %d resp %08x\n", St, St == SD_OK ? R[0] : 0));
+  SD_LOG (("sdcard: CMD8 st %d resp %08x\n", St, St == SD_OK ? R[0] : 0));
   BOOLEAN V2 = (St == SD_OK) && ((R[0] & 0xFFF) == 0x1AA);
   if (St != SD_OK && St != SD_ETIMEOUT) {
     return St;
@@ -412,7 +412,7 @@ SdInit (BOOLEAN PowerCycle)
   for (i = 0; i < 100; i++) {
     St = SdAppCmd (41, (V2 ? 0x40000000u : 0) | 0x00FF8000u, RSP_R3, R);
     if (St != SD_OK) {
-      SD_LOG (("MwSd: ACMD41 st %d (try %u)\n", St, i));
+      SD_LOG (("sdcard: ACMD41 st %d (try %u)\n", St, i));
       return St == SD_ETIMEOUT ? SD_ENOCARD : St;
     }
     if (R[0] & 0x80000000u) {
@@ -422,7 +422,7 @@ SdInit (BOOLEAN PowerCycle)
   }
   mSd.Ocr = R[0];
   mSd.HighCapacity = (R[0] & 0x40000000u) != 0;
-  SD_LOG (("MwSd: ACMD41 OCR %08x after %u tries\n", R[0], i));
+  SD_LOG (("sdcard: ACMD41 OCR %08x after %u tries\n", R[0], i));
   if ((R[0] & 0x80000000u) == 0) {
     return SD_ETIMEOUT;
   }
@@ -437,15 +437,15 @@ SdInit (BOOLEAN PowerCycle)
   if ((St = SdCmd (9, mSd.Rca << 16, RSP_R2, 0, mSd.Csd)) != SD_OK) {
     return St;
   }
-  SD_LOG (("MwSd: CID %08x %08x %08x %08x RCA %04x\n", mSd.Cid[0], mSd.Cid[1], mSd.Cid[2], mSd.Cid[3], mSd.Rca));
-  SD_LOG (("MwSd: CSD %08x %08x %08x %08x\n", mSd.Csd[0], mSd.Csd[1], mSd.Csd[2], mSd.Csd[3]));
+  SD_LOG (("sdcard: CID %08x %08x %08x %08x RCA %04x\n", mSd.Cid[0], mSd.Cid[1], mSd.Cid[2], mSd.Cid[3], mSd.Rca));
+  SD_LOG (("sdcard: CSD %08x %08x %08x %08x\n", mSd.Csd[0], mSd.Csd[1], mSd.Csd[2], mSd.Csd[3]));
   if (SdCsdBits (127, 126) == 1) {
     mSd.Blocks = ((UINT64)SdCsdBits (69, 48) + 1) * 1024;
   } else {
     UINT32 CSize = SdCsdBits (73, 62), Mult = SdCsdBits (49, 47), ReadBl = SdCsdBits (83, 80);
     mSd.Blocks = ((UINT64)(CSize + 1) << (Mult + 2)) << ReadBl >> 9;
   }
-  SD_LOG (("MwSd: %u blocks (%u MiB)\n", (UINT32)mSd.Blocks, (UINT32)(mSd.Blocks >> 11)));
+  SD_LOG (("sdcard: %u blocks (%u MiB)\n", (UINT32)mSd.Blocks, (UINT32)(mSd.Blocks >> 11)));
 
   if ((St = SdCmd (7, mSd.Rca << 16, RSP_R1B, 0, R)) != SD_OK) {
     return St;
@@ -460,11 +460,11 @@ SdInit (BOOLEAN PowerCycle)
   SdSetClock (25000000);
   if (SdCsdBits (94, 94)) {
     if (SdHighSpeed () != SD_OK) {
-      SD_LOG (("MwSd: high speed failed, staying at default speed\n"));
+      SD_LOG (("sdcard: high speed failed, staying at default speed\n"));
       SdSetClock (25000000);
     }
   }
-  SD_LOG (("MwSd: card ready, 4-bit, %u Hz\n", mSd.ClockHz));
+  SD_LOG (("sdcard: card ready, 4-bit, %u Hz\n", mSd.ClockHz));
   mSd.Ready = TRUE;
   return SD_OK;
 }
@@ -558,7 +558,7 @@ SdXfer (UINT64 Lba, UINT32 Count, UINT32 *Buf, BOOLEAN Write)
   UINT32 Raw = (Count > 1 ? RAW_READN : RAW_READ1) | (Write ? (1u << 13) : 0);
   INT32  St  = SdCmd (Op, Arg, RSP_R1, Raw, &R);
   if (St != SD_OK) {
-    SD_LOG (("MwSd: CMD%u %u+%u: %d\n", Op, (UINT32)Lba, Count, St));
+    SD_LOG (("sdcard: CMD%u %u+%u: %d\n", Op, (UINT32)Lba, Count, St));
     return St;
   }
   UINT32 Left = Write ? SdPioOut (Buf, Count * 128) : SdPioIn (Buf, Count * 128);
@@ -568,7 +568,7 @@ SdXfer (UINT64 Lba, UINT32 Count, UINT32 *Buf, BOOLEAN Write)
   }
   BOOLEAN Idle = !Write || SdWaitDat0 (1000000);
   if (Left != 0 || (Int & (INT_DATTMO | INT_DATCRCERR)) || (Int & INT_XFER_COMPL) == 0 || !Idle) {
-    SD_LOG (("MwSd: %u %u+%u failed: %u words left, INT %08x, card idle %u\n", Op, (UINT32)Lba, Count, Left, Int,
+    SD_LOG (("sdcard: %u %u+%u failed: %u words left, INT %08x, card idle %u\n", Op, (UINT32)Lba, Count, Left, Int,
       (UINT32)Idle));
     SdResetHw ();
     return SD_EDATA;
@@ -593,12 +593,12 @@ SdHighSpeed (VOID)
   UINT32 Left = SdPioIn (Sts, 16);
   UINT32 Int  = SdDataDone ();
   if (Left != 0 || (Int & INT_XFER_COMPL) == 0) {
-    SD_LOG (("MwSd: CMD6 status read failed (%u words left, INT %08x)\n", Left, Int));
+    SD_LOG (("sdcard: CMD6 status read failed (%u words left, INT %08x)\n", Left, Int));
     SdResetHw ();
     return SD_EDATA;
   }
   UINT8 Fn = ((UINT8 *)Sts)[16] & 0xF;
-  SD_LOG (("MwSd: CMD6 high speed: group 1 -> %u (status %08x %08x %08x %08x %08x)\n", Fn, Sts[0], Sts[1], Sts[2],
+  SD_LOG (("sdcard: CMD6 high speed: group 1 -> %u (status %08x %08x %08x %08x %08x)\n", Fn, Sts[0], Sts[1], Sts[2],
     Sts[3], Sts[4]));
   if (Fn != 1) {
     return SD_EDATA;

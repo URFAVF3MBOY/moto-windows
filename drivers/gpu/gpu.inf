@@ -1,0 +1,62 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = gpu.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+gpu.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = gpu_Inst, ACPI\MWGP0001
+
+[gpu_Inst.NT]
+FeatureScore = FB
+CopyFiles    = gpu_Files
+AddReg       = gpu_AddReg
+
+[gpu_Files]
+gpu.sys
+
+[gpu_AddReg]
+HKR,, UserModeDriverName,      0x00010000, gpud3d.dll, gpud3d.dll, gpud3d.dll, gpud3d.dll
+HKR,, InstalledDisplayDrivers, 0x00010000, gpud3d, gpud3d, gpud3d, gpud3d
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, VulkanDriverName,        0x00010000, %11%\pvr_vk.json
+HKR,, OpenGLDriverName,        0x00010000, gpugl.dll
+HKR,, OpenGLVersion,           0x00010001, 1
+HKR,, OpenGLFlags,             0x00010001, 1
+
+[gpu_Inst.NT.Services]
+AddService = gpu, 0x00000002, gpu_Svc
+
+[gpu_Svc]
+DisplayName    = %Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\gpu.sys
+LoadOrderGroup = Video
+AddReg         = gpu_Svc_AddReg
+
+[gpu_Svc_AddReg]
+HKR,, MwDisplay, 0x00010001, 1
+HKR,, MwWddm24, 0x00010001, 1
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "Imagination Technologies"
+Disk = "moto-windows driver disk"
+Desc = "Imagination PowerVR BXM-8-256"

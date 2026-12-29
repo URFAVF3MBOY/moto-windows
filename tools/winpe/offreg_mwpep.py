@@ -9,7 +9,7 @@ flags = next((int(x[5:]) for x in parts[1:] if x.startswith("flags")), 0)
 stage = int(mode[5:]) if mode.startswith("stage") else None
 if stage:
     mode = "late"
-SVC = r"ControlSet001\Services\MwPep"
+SVC = r"ControlSet001\Services\cpu"
 hive = H()
 ck(off.OROpenHive(ctypes.c_wchar_p(src), ctypes.byref(hive)), "open hive")
 
@@ -50,20 +50,20 @@ if mode == "status":
 s = key(hive, SVC)
 if mode == "off":
     setv(s, "Start", REG_DWORD, 4)
-    print("MwPep: Start = 4 (off)")
+    print("cpu: Start = 4 (off)")
 else:
     setv(s, "Type", REG_DWORD, 1)
     setv(s, "Start", REG_DWORD, 0)
     setv(s, "ErrorControl", REG_DWORD, 0)
     setv(s, "Group", REG_SZ, "Boot Bus Extender")
-    setv(s, "ImagePath", REG_EXPAND_SZ, r"System32\drivers\MwPep.sys")
+    setv(s, "ImagePath", REG_EXPAND_SZ, r"System32\drivers\cpu.sys")
     setv(s, "DisplayName", REG_SZ, "MediaTek CPU Performance Control")
     setv(s, "Description", REG_SZ, "Sets the CPU cluster speeds (MediaTek cpufreq-hw) for Windows processor power management")
     p = key(hive, SVC + r"\Parameters")
     setv(p, "Stage", REG_DWORD, stage or 5)
     setv(p, "Flags", REG_DWORD, flags)
     setv(p, "Governor", REG_DWORD, 0 if stage else 1)
-    print("MwPep: boot start, Boot Bus Extender", "stage", stage or 5, "flags", flags, "governor", 0 if stage else 1)
+    print("cpu: boot start, Boot Bus Extender", "stage", stage or 5, "flags", flags, "governor", 0 if stage else 1)
 if os.path.exists(dst):
     os.remove(dst)
 ck(off.ORSaveHive(hive, ctypes.c_wchar_p(dst), 10, 0), "save hive")

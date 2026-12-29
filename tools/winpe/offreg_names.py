@@ -9,13 +9,13 @@ DEVICES = {
     "MWWF0001": ("MediaTek Wi-Fi 5 MT6631 Wireless LAN Card", "MediaTek"),
 }
 SERVICES = {
-    "MwUfs": "MediaTek UFS Host Controller",
-    "MwTouch": "ILITEK ILI7807S Touch Screen",
-    "MwBattery": "MediaTek MT6375 Battery",
-    "MwSd": "MediaTek SD Host Controller",
-    "MwWifi": "MediaTek MT6631 Wireless Interface",
+    "ufs": "MediaTek UFS Host Controller",
+    "touch": "ILITEK ILI7807S Touch Screen",
+    "battery": "MediaTek MT6375 Battery",
+    "sdcard": "MediaTek SD Host Controller",
+    "wifi-probe": "MediaTek MT6631 Wireless Interface",
     "wificxsampleclientkm": "MediaTek Wi-Fi 5 MT6631 Wireless LAN Card",
-    "MwWifiCx": "MediaTek Wi-Fi 5 MT6631 Wireless LAN Card",
+    "wifi": "MediaTek Wi-Fi 5 MT6631 Wireless LAN Card",
 }
 
 def opened(hive, path):

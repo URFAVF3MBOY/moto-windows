@@ -1,7 +1,7 @@
 import struct, sys
 d = open(sys.argv[1], "rb").read()
 if d[:8] != b"MWTPDBG1":
-    sys.exit("no breadcrumbs: MwTouch.sys never ran (DriverEntry not reached)")
+    sys.exit("no breadcrumbs: touch.sys never ran (DriverEntry not reached)")
 names = "Boots Stage AddStatus PrepStatus D0Status VhfStatus Isr IsrOther Timer TimerHit SpiTimeout BadAck NotFinger Reports EintSta EintMask EintDom LastAck".split()
 v = struct.unpack_from("<2I4i12I", d, 8)
 for n, x in zip(names, v):

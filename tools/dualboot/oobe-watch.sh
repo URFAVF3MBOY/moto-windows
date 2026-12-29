@@ -12,7 +12,7 @@ for i in $(seq 1 "$N"); do
     t=$(python -c "import sys; d=open(sys.argv[1],'rb').read(); n=int.from_bytes(d[8:16],'little'); print(d[16:16+n].decode('latin1'))" "images/ufslog-oobe$i.bin")
     echo "$(date +%T) back in Android (round $i): $(echo "$t" | grep -E 'area: LUN' | head -1)"
     if ! echo "$t" | grep -q "StorPortInitialize"; then
-        echo "no readable MwUfs log (RAM lost after a hard reset?) - stopping, look at the phone"; exit 1
+        echo "no readable ufs log (RAM lost after a hard reset?) - stopping, look at the phone"; exit 1
     fi
     if echo "$t" | grep -q BUGCHECK; then
         echo "$t" | sed -n '/BUGCHECK/,$p' | head -20

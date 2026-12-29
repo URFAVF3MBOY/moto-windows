@@ -1,0 +1,51 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = gpu-probe.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+gpu-probe.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = gpu_probe_Inst, ACPI\MWGP0001
+
+[gpu_probe_Inst.NT]
+CopyFiles = gpu_probe_Files
+
+[gpu_probe_Files]
+gpu-probe.sys
+
+[gpu_probe_Inst.NT.Services]
+AddService = gpu-probe, 0x00000002, gpu_probe_Svc
+
+[gpu_probe_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\gpu-probe.sys
+
+[gpu_probe_Inst.NT.Wdf]
+KmdfService = gpu-probe, gpu_probe_wdfsect
+
+[gpu_probe_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "Imagination Technologies"
+Desc = "Imagination PowerVR BXM-8-256"
+Disk = "moto-windows driver disk"

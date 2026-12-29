@@ -24,7 +24,7 @@ try {
         if (Test-Path $dst) { takeown /f $dst /a | Out-Null; icacls $dst /grant "*S-1-5-32-544:F" | Out-Null }
         Copy-Item $src $dst -Force
     }
-    Put $Kmd "$sys\drivers\MwGpuKmd.sys"
+    Put $Kmd "$sys\drivers\gpu.sys"
     Put (Join-Path $Build "pvr_vk.dll") "$sys\pvr_vk.dll"
     '{ "file_format_version": "1.0.0", "ICD": { "library_path": "pvr_vk.dll", "api_version": "1.1.0" } }' |
         Set-Content -Encoding ascii "$sys\pvr_vk.json"
@@ -98,7 +98,7 @@ timeout /t 2 /nobreak >nul
 start "" "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" --user-data-dir=C:\mwgpu\edge-profile --no-first-run --remote-debugging-port=9222 --use-angle=vulkan --disable-angle-features=basicGLLineRasterization --ignore-gpu-blocklist --enable-logging --v=1 --log-file=C:\mwgpu\logs\edge.log edge://gpu
 '@ | Set-Content -Encoding ascii "${L}:\mwgpu\edge-vulkan.cmd"
     "Vulkan loader in the installed Windows: " + $(if (Test-Path "$sys\vulkan-1.dll") { "yes, " + (Get-Item "$sys\vulkan-1.dll").VersionInfo.FileVersion } else { "NO (vulkan-1.dll missing)" })
-    "installed: MwGpuKmd.sys, pvr_vk.dll, pvr_vk.json, System32\pvr ($((Get-ChildItem "$sys\pvr").Count) files), C:\mwgpu\vulkan-test.cmd"
+    "installed: gpu.sys, pvr_vk.dll, pvr_vk.json, System32\pvr ($((Get-ChildItem "$sys\pvr").Count) files), C:\mwgpu\vulkan-test.cmd"
 } finally {
     Remove-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber 3 -AccessPath "${L}:\"
 }

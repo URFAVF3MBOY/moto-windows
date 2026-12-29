@@ -5,7 +5,7 @@ src, dst = sys.argv[1], sys.argv[2]
 hive = H()
 ck(off.OROpenHive(ctypes.c_wchar_p(src), ctypes.byref(hive)), "open hive")
 ufs = key(hive, r"ControlSet001\Enum\ACPI\MWUF0001\0")
-setv(ufs, "Service", REG_SZ, "MwUfs")
+setv(ufs, "Service", REG_SZ, "ufs")
 setv(ufs, "ClassGUID", REG_SZ, "{4d36e97b-e325-11ce-bfc1-08002be10318}")
 setv(ufs, "Class", REG_SZ, "SCSIAdapter")
 setv(ufs, "DeviceDesc", REG_SZ, "UFS host controller (cancunn)")

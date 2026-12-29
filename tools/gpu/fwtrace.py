@@ -1,6 +1,6 @@
 import os, re, sys
 
-HDR = os.path.join(os.path.dirname(__file__), "..", "..", "drivers", "MwGpu", "ddk", "include", "rgx_fwif_sf.h")
+HDR = os.path.join(os.path.dirname(__file__), "..", "..", "drivers", "gpu-probe", "ddk", "include", "rgx_fwif_sf.h")
 
 def load():
     src = open(HDR, encoding="utf-8", errors="replace").read()

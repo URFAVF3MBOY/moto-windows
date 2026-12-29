@@ -1,10 +1,10 @@
-name: Build MwUsbIo (ARM64)
+name: Build usbio (ARM64)
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["drivers/MwUsbIo/**", ".github/workflows/build-usbio.yml"]
+    paths: ["drivers/usbio/**", ".github/workflows/build-usbio.yml"]
 
 jobs:
   build:
@@ -12,15 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
-      - name: Build MwUsbIo (test-signed)
-        run: msbuild drivers\MwUsbIo\MwUsbIo.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build usbio (test-signed)
+        run: msbuild drivers\usbio\usbio.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
       - name: Collect
         shell: pwsh
         run: |
           New-Item -ItemType Directory out | Out-Null
-          Get-ChildItem drivers\MwUsbIo\ARM64\Release -File -Recurse -Include *.sys, *.pdb, *.cer | Copy-Item -Destination out
+          Get-ChildItem drivers\usbio\ARM64\Release -File -Recurse -Include *.sys, *.pdb, *.cer | Copy-Item -Destination out
           Get-ChildItem out
       - uses: actions/upload-artifact@v4
         with:
-          name: MwUsbIo-arm64
+          name: usbio-arm64
           path: out/

@@ -9,15 +9,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
-      - name: Build MwMdm (test-signed)
-        run: msbuild drivers\MwMdm\MwMdm.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
+      - name: Build lte (test-signed)
+        run: msbuild drivers\lte\lte.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m
       - name: Collect
         shell: pwsh
         run: |
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item drivers\MwMdm\ARM64\Release\MwMdm\* out\ -Recurse
-          Get-ChildItem drivers\MwMdm\ARM64\Release -File | Where-Object { $_.Extension -in ".cer", ".pdb" } | Copy-Item -Destination out
+          Copy-Item drivers\lte\ARM64\Release\lte\* out\ -Recurse
+          Get-ChildItem drivers\lte\ARM64\Release -File | Where-Object { $_.Extension -in ".cer", ".pdb" } | Copy-Item -Destination out
       - uses: actions/upload-artifact@v4
         with:
-          name: MwMdm-arm64
+          name: lte-arm64
           path: out/

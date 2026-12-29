@@ -95,10 +95,10 @@ static int hw_open(void)
 {
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 50 && h == INVALID_HANDLE_VALUE; i++) {
-        h = CreateFileA("\\\\.\\MwUsbIo", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        h = CreateFileA("\\\\.\\usbio", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) Sleep(100);
     }
-    if (h == INVALID_HANDLE_VALUE) { lg("open MwUsbIo failed: %lu", GetLastError()); return 0; }
+    if (h == INVALID_HANDLE_VALUE) { lg("open usbio failed: %lu", GetLastError()); return 0; }
     g_io = h;
     U = map(h, 0x11210000, 0x10000); PHY = map(h, 0x11e40000, 0x1000); PERI = map(h, 0x11036000, 0x1000);
     return U && PHY && PERI;
@@ -230,12 +230,12 @@ static int hid_send(const uint8_t *r, int n)
     if (g_hid == INVALID_HANDLE_VALUE) {
         if (now_ms() < again) return -1;
         again = now_ms() + 3000;
-        g_hid = CreateFileA("\\\\.\\MwHid", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        g_hid = CreateFileA("\\\\.\\usbinput", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (g_hid == INVALID_HANDLE_VALUE) return -1;
         lg("keys and mouse go to Windows");
     }
     if (DeviceIoControl(g_hid, IOCTL_MWHID_REPORT, (void *)r, n, &l, 1, &k, NULL)) return l;
-    lg("MwHid: %lu", GetLastError());
+    lg("usbinput: %lu", GetLastError());
     CloseHandle(g_hid); g_hid = INVALID_HANDLE_VALUE;
     return -1;
 }
@@ -480,7 +480,7 @@ static void host_loop(double ms)
 }
 
 #ifndef MWHOST_SIM
-#define CHARGE "SYSTEM\\CurrentControlSet\\Services\\MwBattery\\Charge"
+#define CHARGE "SYSTEM\\CurrentControlSet\\Services\\battery\\Charge"
 static volatile LONG g_stop, g_shutdown;
 static void power(DWORD on)
 {
@@ -630,7 +630,7 @@ static int install(void)
     SC_HANDLE m = OpenSCManagerA(NULL, NULL, SC_MANAGER_CREATE_SERVICE), s;
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     s = m ? CreateServiceA(m, "mwhost", "MediaTek USB Host Service", SERVICE_START, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                           exe, NULL, NULL, "MwUsbIo\0", NULL, NULL) : NULL;
+                           exe, NULL, NULL, "usbio\0", NULL, NULL) : NULL;
     if (!s && GetLastError() == ERROR_SERVICE_EXISTS) s = OpenServiceA(m, "mwhost", SERVICE_START);
     if (!s || (!StartServiceA(s, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)) { printf("service: %lu\n", GetLastError()); return 1; }
     puts("installed and started");

@@ -17,7 +17,7 @@
 #include <share.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
-#include "../../drivers/MwGpuKmd/MwUapi.h"
+#include "../../drivers/gpu/MwUapi.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")

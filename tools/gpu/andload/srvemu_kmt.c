@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "srvemu.h"
-#include "..\..\..\drivers\MwGpuKmd\MwUapi.h"
+#include "..\..\..\drivers\gpu\MwUapi.h"
 
 typedef NTSTATUS (APIENTRY *PFN_KMT)(void *);
 static HMODULE g_w32u, g_gdi;
@@ -43,7 +43,7 @@ static int setup(void)
         D3DKMT_UMDFILENAMEINFO umd = { KMTUMDVERSION_DX11 };
         D3DKMT_QUERYADAPTERINFO qu = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
         KMT(QueryAdapterInfo, &qu);
-        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"MwGpu")) g_adapter = info[i].hAdapter;
+        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpu-probe")) g_adapter = info[i].hAdapter;
     }
     if (!g_adapter) { fprintf(stderr, "srvemu(kmt): no PowerVR adapter\n"); return 0; }
     D3DKMT_CREATEDEVICE dev = { 0 };
@@ -64,7 +64,7 @@ static int setup(void)
         g_fencecpus[i] = (volatile UINT64 *)c.Info.MonitoredFence.FenceValueCPUVirtualAddress;
     }
     g_ready = 1;
-    fprintf(stderr, "srvemu(kmt): MwGpuKmd device ready\n");
+    fprintf(stderr, "srvemu(kmt): gpu device ready\n");
     return 1;
 }
 

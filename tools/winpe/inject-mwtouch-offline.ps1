@@ -12,9 +12,9 @@ New-Item -ItemType Directory -Force $mnt | Out-Null
 & $dism /English /Mount-Wim /WimFile:$wim /Index:$Index /MountDir:$mnt
 $ok = $false
 try {
-    Copy-Item $Sys (Join-Path $mnt "Windows\System32\drivers\MwTouch.sys") -Force
+    Copy-Item $Sys (Join-Path $mnt "Windows\System32\drivers\touch.sys") -Force
     if ($env:MWINFO -eq "1") { Copy-Item (Join-Path $PSScriptRoot "mwinfo.cmd") (Join-Path $mnt "mwinfo.cmd") -Force }
-    Copy-Item $Ufs (Join-Path $mnt "Windows\System32\drivers\MwUfs.sys") -Force
+    Copy-Item $Ufs (Join-Path $mnt "Windows\System32\drivers\ufs.sys") -Force
     $hive = Join-Path $mnt "Windows\System32\config\SYSTEM"
     $orig = Join-Path $Out "SYSTEM.orig"; $new = Join-Path $Out "SYSTEM.new"
     Copy-Item $hive $orig -Force

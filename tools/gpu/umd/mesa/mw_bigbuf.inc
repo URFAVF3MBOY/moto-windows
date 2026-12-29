@@ -24,7 +24,7 @@ mw_big_create(struct pipe_context *pipe, ShaderResourceView *v, struct pipe_reso
    }
    static int told;
    if (size > (MW_WIN + 1) * step && told++ < 10)
-      fprintf(stderr, "MwGpuUmd: a buffer view of %u elements: only the first %u can be read\n", size / bs, (MW_WIN + 1) * MW_WIN_ELEMENTS);
+      fprintf(stderr, "gpud3d: a buffer view of %u elements: only the first %u can be read\n", size / bs, (MW_WIN + 1) * MW_WIN_ELEMENTS);
 }
 
 static void

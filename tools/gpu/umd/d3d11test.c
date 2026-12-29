@@ -63,7 +63,7 @@ int main(int argc, char **argv)
         hr = D3D11CreateDevice((IDXGIAdapter *)pick, D3D_DRIVER_TYPE_UNKNOWN, NULL, cflags, fls + 1, ARRAYSIZE(fls) - 1,
                                D3D11_SDK_VERSION, &dev, &got, &ctx);
     printf("D3D11CreateDevice: %08lx, feature level %s\n", hr, fl_name(got));
-    printf("loaded: MwGpuUmd.dll %s, vulkan-1.dll %s, pvr_vk.dll %s\n", GetModuleHandleA("MwGpuUmd.dll") ? "yes" : "no",
+    printf("loaded: gpud3d.dll %s, vulkan-1.dll %s, pvr_vk.dll %s\n", GetModuleHandleA("gpud3d.dll") ? "yes" : "no",
            GetModuleHandleA("vulkan-1.dll") ? "yes" : "no", GetModuleHandleA("pvr_vk.dll") ? "yes" : "no");
     if (FAILED(hr)) return 1;
 

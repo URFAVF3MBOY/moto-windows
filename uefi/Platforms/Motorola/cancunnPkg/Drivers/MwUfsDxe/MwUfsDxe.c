@@ -346,7 +346,7 @@ MwUfsCallback (
   switch (CallbackPhase) {
     case EdkiiUfsHcPreHce:
       UfsDeviceReset ();
-      DEBUG ((EFI_D_WARN, "MwUfs: PreHce, device reset, HCE %08x\n", UfsR (UFS_HCE)));
+      DEBUG ((EFI_D_WARN, "ufs: PreHce, device reset, HCE %08x\n", UfsR (UFS_HCE)));
       break;
     case EdkiiUfsHcPreLinkStartup:
       for (UINT32 Attr = 0x155E; Attr <= 0x155F; Attr++) {
@@ -354,11 +354,11 @@ MwUfsCallback (
         Cmd.Opcode = 0x02;
         Cmd.Arg1   = Attr << 16;
         Status = Drv->UfsExecUicCommand (Drv, &Cmd);
-        DEBUG ((EFI_D_WARN, "MwUfs: DME_SET %x = 0: %r (result %x)\n", Attr, Status, Cmd.Arg2));
+        DEBUG ((EFI_D_WARN, "ufs: DME_SET %x = 0: %r (result %x)\n", Attr, Status, Cmd.Arg2));
       }
       break;
     case EdkiiUfsHcPostLinkStartup:
-      DEBUG ((EFI_D_WARN, "MwUfs: link up, HCS %08x\n", UfsR (UFS_HCS)));
+      DEBUG ((EFI_D_WARN, "ufs: link up, HCS %08x\n", UfsR (UFS_HCS)));
       break;
     default:
       break;
@@ -543,7 +543,7 @@ InstallWinArea (VOID)
       continue;
     }
     if (EFI_ERROR (FindWinArea (Bio, &Start, &End))) {
-      DEBUG ((EFI_D_WARN, "MwUfs: no Windows area on LUN 2\n"));
+      DEBUG ((EFI_D_WARN, "ufs: no Windows area on LUN 2\n"));
       break;
     }
     ZeroMem (&mWinArea, sizeof (mWinArea));
@@ -570,7 +570,7 @@ InstallWinArea (VOID)
 
     if (!EFI_ERROR (gBS->InstallMultipleProtocolInterfaces (&mWinAreaHandle, &gEfiBlockIoProtocolGuid, &mWinArea.BlockIo,
                                                             &gEfiDevicePathProtocolGuid, mWinArea.Path, NULL))) {
-      DEBUG ((EFI_D_WARN, "MwUfs: Windows area LBA %lx-%lx (%lu MiB)\n", Start, End,
+      DEBUG ((EFI_D_WARN, "ufs: Windows area LBA %lx-%lx (%lu MiB)\n", Start, End,
               MultU64x32 (End - Start + 1, mWinArea.Media.BlockSize) >> 20));
       gBS->ConnectController (mWinAreaHandle, NULL, NULL, TRUE);
     }
@@ -624,7 +624,7 @@ BootWindowsFromArea (VOID)
         gRT->SetVariable (L"BootNext", &gEfiGlobalVariableGuid,
                           EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                           sizeof (BootNext), &BootNext);
-        DEBUG ((EFI_D_WARN, "MwUfs: BootNext = Boot%04x (Windows on UFS)\n", BootNext));
+        DEBUG ((EFI_D_WARN, "ufs: BootNext = Boot%04x (Windows on UFS)\n", BootNext));
       }
       EfiBootManagerFreeLoadOption (&Option);
     }
@@ -667,7 +667,7 @@ UfsSetFastMode (VOID)
   UINT32 Gear, Lanes, R = 0, Hcs;
   UINTN  T;
 
-  DEBUG ((EFI_D_WARN, "MwUfs: link lanes tx %x rx %x, max HS gear host %x device %x\n", Txl, Rxl, Hg, Dg));
+  DEBUG ((EFI_D_WARN, "ufs: link lanes tx %x rx %x, max HS gear host %x device %x\n", Txl, Rxl, Hg, Dg));
   if (Txl == 0xFFFFFFFF || Rxl == 0xFFFFFFFF || Hg == 0xFFFFFFFF || Dg == 0xFFFFFFFF) {
     return FALSE;
   }
@@ -693,7 +693,7 @@ UfsSetFastMode (VOID)
   R |= DmeSet (DME_TC0REPLAYTIMEOUT, 65535);
   R |= DmeSet (DME_AFC0REQTIMEOUT, 32767);
   if (R != 0) {
-    DEBUG ((EFI_D_ERROR, "MwUfs: setting the HS attributes failed (%x)\n", R));
+    DEBUG ((EFI_D_ERROR, "ufs: setting the HS attributes failed (%x)\n", R));
     return FALSE;
   }
   UfsW (UFS_IS, IS_UPMS);
@@ -703,12 +703,12 @@ UfsSetFastMode (VOID)
   }
   Hcs = UfsR (UFS_HCS);
   UfsW (UFS_IS, IS_UPMS);
-  DEBUG ((EFI_D_WARN, "MwUfs: PA_PWRMODE fast: r %x, UPMS after %u ms, UPMCRS %x -> HS-G%u rate B x%u\n",
+  DEBUG ((EFI_D_WARN, "ufs: PA_PWRMODE fast: r %x, UPMS after %u ms, UPMCRS %x -> HS-G%u rate B x%u\n",
           R, (UINT32)T, (Hcs >> 8) & 7, Gear, Lanes));
   if (R != 0 || T == 1000 || ((Hcs >> 8) & 7) != 1) {
     return FALSE;
   }
-  DEBUG ((EFI_D_WARN, "MwUfs: now rx gear %x tx gear %x pwrmode %x\n", DmeGetX (PA_RXGEAR, FALSE),
+  DEBUG ((EFI_D_WARN, "ufs: now rx gear %x tx gear %x pwrmode %x\n", DmeGetX (PA_RXGEAR, FALSE),
           DmeGetX (PA_TXGEAR, FALSE), DmeGetX (PA_PWRMODE, FALSE)));
   return TRUE;
 }
@@ -721,8 +721,8 @@ OnEndOfDxe (IN EFI_EVENT Event, IN VOID *Context)
   gBS->CloseEvent (Event);
   MpBridgePrepare ();
   if (mUfsHandle != NULL) {
-    DEBUG ((EFI_D_WARN, "MwUfs: connect UFS (EndOfDxe): %r\n", gBS->ConnectController (mUfsHandle, NULL, NULL, TRUE)));
-    DEBUG ((EFI_D_WARN, "MwUfs: HS link %a\n", UfsSetFastMode () ? "on" : "FAILED, staying in PWM-G1"));
+    DEBUG ((EFI_D_WARN, "ufs: connect UFS (EndOfDxe): %r\n", gBS->ConnectController (mUfsHandle, NULL, NULL, TRUE)));
+    DEBUG ((EFI_D_WARN, "ufs: HS link %a\n", UfsSetFastMode () ? "on" : "FAILED, staying in PWM-G1"));
   }
   if (CompareMem ((VOID *)(UINTN)0x200000000ULL, "MWWIFI", 6) == 0 ||
       CompareMem ((VOID *)(UINTN)0x200000000ULL, "MWSD", 4) == 0 ||
@@ -730,7 +730,7 @@ OnEndOfDxe (IN EFI_EVENT Event, IN VOID *Context)
       CompareMem ((VOID *)(UINTN)0x200000000ULL, "MWGPU", 5) == 0) {
     ZeroMem ((VOID *)(UINTN)0x200000000ULL, 16);
     WriteBackDataCacheRange ((VOID *)(UINTN)0x200000000ULL, 16);
-    DEBUG ((EFI_D_WARN, "MwUfs: probe run (Wi-Fi / SD / CPU / GPU), warm reset to Android\n"));
+    DEBUG ((EFI_D_WARN, "ufs: probe run (Wi-Fi / SD / CPU / GPU), warm reset to Android\n"));
     gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
     return;
   }
@@ -880,10 +880,10 @@ OnReadyToBoot (
   gBS->CloseEvent (Event);
   if (mUfsHandle != NULL) {
     EFI_STATUS S = gBS->ConnectController (mUfsHandle, NULL, NULL, TRUE);
-    DEBUG ((EFI_D_WARN, "MwUfs: connect UFS: %r\n", S));
+    DEBUG ((EFI_D_WARN, "ufs: connect UFS: %r\n", S));
   }
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
-    DEBUG ((EFI_D_WARN, "MwUfs: no block devices\n"));
+    DEBUG ((EFI_D_WARN, "ufs: no block devices\n"));
     return;
   }
   for (UINTN i = 0; i < Count; i++) {
@@ -892,7 +892,7 @@ OnReadyToBoot (
       continue;
     }
     Text = ConvertDevicePathToText (DevicePathFromHandle (Handles[i]), TRUE, TRUE);
-    DEBUG ((EFI_D_WARN, "MwUfs: blk %u %a blocks %lx x %u  %s\n", (UINT32)i,
+    DEBUG ((EFI_D_WARN, "ufs: blk %u %a blocks %lx x %u  %s\n", (UINT32)i,
             BlockIo->Media->LogicalPartition ? "part" : "disk", BlockIo->Media->LastBlock + 1,
             BlockIo->Media->BlockSize, Text != NULL ? Text : L"?"));
     if (Text != NULL) {
@@ -936,10 +936,10 @@ MwUfsEntry (
   }
 
   Status = gBS->InstallMultipleProtocolInterfaces (&Handle, &gEdkiiUfsHcPlatformProtocolGuid, &mUfsHcPlatform, NULL);
-  DEBUG ((EFI_D_WARN, "MwUfs: platform protocol %r\n", Status));
+  DEBUG ((EFI_D_WARN, "ufs: platform protocol %r\n", Status));
   Status = gBS->InstallMultipleProtocolInterfaces (&mUfsHandle, &gEdkiiUfsHostControllerProtocolGuid, &mUfsHc,
                                                    &gEfiDevicePathProtocolGuid, &mUfsDevicePath, NULL);
-  DEBUG ((EFI_D_WARN, "MwUfs: UFS host controller protocol %r\n", Status));
+  DEBUG ((EFI_D_WARN, "ufs: UFS host controller protocol %r\n", Status));
 
   {
     EFI_EVENT EndOfDxe;

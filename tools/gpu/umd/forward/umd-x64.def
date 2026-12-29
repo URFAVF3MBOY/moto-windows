@@ -1,4 +1,4 @@
-LIBRARY MwGpuUmd
+LIBRARY gpud3d
 EXPORTS
-  OpenAdapter10=MwGpuUmdX.OpenAdapter10
-  OpenAdapter10_2=MwGpuUmdX.OpenAdapter10_2
+  OpenAdapter10=gpud3dX.OpenAdapter10
+  OpenAdapter10_2=gpud3dX.OpenAdapter10_2

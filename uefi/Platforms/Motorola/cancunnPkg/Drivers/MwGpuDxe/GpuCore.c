@@ -47,7 +47,7 @@ GpuPmifWait (UINT32 State)
     }
     GPU_STALL (1);
   }
-  GPU_LOG (("MwGpu: PMIF timeout (sta %08x, want %u)\n", GPU_R32 (GPU_PMIF_STA), State));
+  GPU_LOG (("gpu-probe: PMIF timeout (sta %08x, want %u)\n", GPU_R32 (GPU_PMIF_STA), State));
   return FALSE;
 }
 
@@ -87,7 +87,7 @@ GpuPmicSelfTimerOff (VOID)
   if (V >= 0 && (V & 1) != 0) {
     GpuPmicWrite (MT6363_SELFWDT, (UINT32)V & ~1u);
   }
-  GPU_LOG (("MwGpu: PMIC self-protection timer %x -> %x\n", V, GpuPmicRead (MT6363_SELFWDT)));
+  GPU_LOG (("gpu-probe: PMIC self-protection timer %x -> %x\n", V, GpuPmicRead (MT6363_SELFWDT)));
 }
 
 STATIC
@@ -106,7 +106,7 @@ GpuVgpu (BOOLEAN On)
     GpuPmicWrite (MT6363_BUCK_EN, (UINT32)En & ~MT6363_VBUCK5_EN);
   }
   INT32 Now = GpuPmicRead (MT6363_BUCK_EN);
-  GPU_LOG (("MwGpu: VGPU (MT6363 VBUCK5) %a: EN reg %02x -> %02x, VOSEL %02x\n", On ? "on" : "off", En, Now,
+  GPU_LOG (("gpu-probe: VGPU (MT6363 VBUCK5) %a: EN reg %02x -> %02x, VOSEL %02x\n", On ? "on" : "off", En, Now,
     GpuPmicRead (MT6363_VBUCK5_VOSEL)));
   return Now >= 0 && (((UINT32)Now & MT6363_VBUCK5_EN) != 0) == On;
 }
@@ -126,7 +126,7 @@ GpuAoc (BOOLEAN On)
     }
   }
   if (i == 5000) {
-    GPU_LOG (("MwGpu: SPM semaphore M4 timeout (%08x)\n", GPU_R32 (GPU_SPM_SEMA_M4)));
+    GPU_LOG (("gpu-probe: SPM semaphore M4 timeout (%08x)\n", GPU_R32 (GPU_SPM_SEMA_M4)));
     return FALSE;
   }
   UINT32 Before = GPU_R32 (GPU_SPM_BUCK_ISO);
@@ -139,7 +139,7 @@ GpuAoc (BOOLEAN On)
   }
   GPU_W32 (GPU_SPM_SEMA_M4, GPU_R32 (GPU_SPM_SEMA_M4) | 1);
   GPU_STALL (10);
-  GPU_LOG (("MwGpu: AOC %a: BUCK_ISO %08x -> %08x, sema %08x\n", On ? "on" : "off", Before,
+  GPU_LOG (("gpu-probe: AOC %a: BUCK_ISO %08x -> %08x, sema %08x\n", On ? "on" : "off", Before,
     GPU_R32 (GPU_SPM_BUCK_ISO), GPU_R32 (GPU_SPM_SEMA_M4)));
   return TRUE;
 }
@@ -173,7 +173,7 @@ GpuMtcmos (UINT64 Ctl, CONST CHAR8 *Name, BOOLEAN BusProt, BOOLEAN On)
     GPU_W32 (Ctl, GPU_R32 (Ctl) | GPU_PWR_ON);
     GPU_W32 (Ctl, GPU_R32 (Ctl) | GPU_PWR_ON_2ND);
     if (!GpuPoll (Ctl, GPU_PWR_STA, GPU_PWR_STA, 10000)) {
-      GPU_LOG (("MwGpu: %a: no power ack (%08x)\n", Name, GPU_R32 (Ctl)));
+      GPU_LOG (("gpu-probe: %a: no power ack (%08x)\n", Name, GPU_R32 (Ctl)));
       return FALSE;
     }
     GPU_STALL (100);
@@ -182,7 +182,7 @@ GpuMtcmos (UINT64 Ctl, CONST CHAR8 *Name, BOOLEAN BusProt, BOOLEAN On)
     GPU_W32 (Ctl, GPU_R32 (Ctl) | GPU_PWR_RST_B);
     GPU_W32 (Ctl, GPU_R32 (Ctl) & ~GPU_SRAM_PDN);
     if (!GpuPoll (Ctl, GPU_SRAM_ACK, 0, 10000)) {
-      GPU_LOG (("MwGpu: %a: SRAM ack still set (%08x)\n", Name, GPU_R32 (Ctl)));
+      GPU_LOG (("gpu-probe: %a: SRAM ack still set (%08x)\n", Name, GPU_R32 (Ctl)));
       Ok = FALSE;
     }
     if (BusProt) {
@@ -198,7 +198,7 @@ GpuMtcmos (UINT64 Ctl, CONST CHAR8 *Name, BOOLEAN BusProt, BOOLEAN On)
     }
     GPU_W32 (Ctl, GPU_R32 (Ctl) | GPU_SRAM_PDN);
     if (!GpuPoll (Ctl, GPU_SRAM_ACK, GPU_SRAM_ACK, 10000)) {
-      GPU_LOG (("MwGpu: %a: no SRAM off ack (%08x)\n", Name, GPU_R32 (Ctl)));
+      GPU_LOG (("gpu-probe: %a: no SRAM off ack (%08x)\n", Name, GPU_R32 (Ctl)));
       Ok = FALSE;
     }
     GPU_W32 (Ctl, GPU_R32 (Ctl) | GPU_PWR_ISO);
@@ -207,11 +207,11 @@ GpuMtcmos (UINT64 Ctl, CONST CHAR8 *Name, BOOLEAN BusProt, BOOLEAN On)
     GPU_W32 (Ctl, GPU_R32 (Ctl) & ~GPU_PWR_ON);
     GPU_W32 (Ctl, GPU_R32 (Ctl) & ~GPU_PWR_ON_2ND);
     if (!GpuPoll (Ctl, GPU_PWR_STA, 0, 10000)) {
-      GPU_LOG (("MwGpu: %a: status still on (%08x)\n", Name, GPU_R32 (Ctl)));
+      GPU_LOG (("gpu-probe: %a: status still on (%08x)\n", Name, GPU_R32 (Ctl)));
       Ok = FALSE;
     }
   }
-  GPU_LOG (("MwGpu: %a %a: PWR_CON %08x -> %08x, PWR_STATUS %08x, bus prot sta CAC %08x C6C %08x\n", Name,
+  GPU_LOG (("gpu-probe: %a %a: PWR_CON %08x -> %08x, PWR_STATUS %08x, bus prot sta CAC %08x C6C %08x\n", Name,
     On ? "on" : "off", Before, GPU_R32 (Ctl), GPU_R32 (GPU_SPM_PWR_STA), GPU_R32 (GPU_INFRA_AO + 0xCAC),
     GPU_R32 (GPU_INFRA_AO + 0xC6C)));
   return Ok;
@@ -250,7 +250,7 @@ GpuClock (UINT32 Mhz)
     GPU_W32 (GPU_MFGPLL + 0x14, GPU_R32 (GPU_MFGPLL + 0x14) | 2);
     GPU_W32 (GPU_MFGPLL + 0x14, GPU_R32 (GPU_MFGPLL + 0x14) & ~1u);
   }
-  GPU_LOG (("MwGpu: clock %u MHz: CLK_CFG %08x -> %08x, MFGPLL CON0 %08x CON1 %08x (%u MHz) CON3 %08x\n", Mhz,
+  GPU_LOG (("gpu-probe: clock %u MHz: CLK_CFG %08x -> %08x, MFGPLL CON0 %08x CON1 %08x (%u MHz) CON3 %08x\n", Mhz,
     Before, GPU_R32 (GPU_CLK_CFG), GPU_R32 (GPU_MFGPLL + 0x08), GPU_R32 (GPU_MFGPLL + 0x0C), GpuPllMhz (),
     GPU_R32 (GPU_MFGPLL + 0x14)));
   return TRUE;
@@ -265,7 +265,7 @@ GpuLogState (CONST CHAR8 *When)
 #else
   INT32 En = -1, Vosel = -1;
 #endif
-  GPU_LOG (("MwGpu: %a: PWR_STATUS %08x MFG0 %08x MFG1 %08x MFG2 %08x BUCK_ISO %08x CLK_CFG %08x "
+  GPU_LOG (("gpu-probe: %a: PWR_STATUS %08x MFG0 %08x MFG1 %08x MFG2 %08x BUCK_ISO %08x CLK_CFG %08x "
             "MFGPLL CON0 %08x CON1 %08x CON3 %08x, MT6363 EN %02x VOSEL %02x\n", When,
     GPU_R32 (GPU_SPM_PWR_STA), GPU_R32 (GPU_SPM_MFG0), GPU_R32 (GPU_SPM_MFG1), GPU_R32 (GPU_SPM_MFG2),
     GPU_R32 (GPU_SPM_BUCK_ISO), GPU_R32 (GPU_CLK_CFG), GPU_R32 (GPU_MFGPLL + 0x08), GPU_R32 (GPU_MFGPLL + 0x0C),
@@ -277,7 +277,7 @@ BOOLEAN
 GpuPowerOn (UINT32 Mhz)
 {
   if ((GPU_R32 (GPU_SPM_MFG0) & GPU_PWR_STA) != GPU_PWR_STA) {
-    GPU_LOG (("MwGpu: MFG0 is off (%08x), not going further\n", GPU_R32 (GPU_SPM_MFG0)));
+    GPU_LOG (("gpu-probe: MFG0 is off (%08x), not going further\n", GPU_R32 (GPU_SPM_MFG0)));
     return FALSE;
   }
 #ifndef GPU_NO_PMIC

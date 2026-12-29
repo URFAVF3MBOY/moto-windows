@@ -1,0 +1,50 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = ufs.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+ufs.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = ufs_Inst, ACPI\MWUF0001
+
+[ufs_Inst.NT]
+CopyFiles = ufs_Files
+
+[ufs_Files]
+ufs.sys
+
+[ufs_Inst.NT.Services]
+AddService = ufs, 0x00000002, ufs_Svc
+
+[ufs_Svc]
+DisplayName   = %Desc%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+ServiceBinary  = %12%\ufs.sys
+LoadOrderGroup = SCSI miniport
+AddReg         = ufs_Svc_AddReg
+
+[ufs_Svc_AddReg]
+HKR, "Parameters", "BusType", 0x00010001, 0x00000013
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Disk = "moto-windows driver disk"
+Desc = "MediaTek UFS Host Controller"

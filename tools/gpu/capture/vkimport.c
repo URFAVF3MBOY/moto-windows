@@ -5,7 +5,7 @@
 #include "vkload.h"
 #include <winternl.h>
 #include <d3dkmthk.h>
-#include "..\..\..\drivers\MwGpuKmd\MwUapi.h"
+#include "..\..\..\drivers\gpu\MwUapi.h"
 #pragma comment(lib, "gdi32.lib")
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("%s -> %d\n", #x, r_); return 1; } } while (0)
@@ -21,7 +21,7 @@ static uint32_t *kmt_alloc(D3DKMT_HANDLE *hal, D3DKMT_HANDLE *hpq, volatile uint
         D3DKMT_UMDFILENAMEINFO umd = { KMTUMDVERSION_DX11 };
         D3DKMT_QUERYADAPTERINFO q = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
         D3DKMTQueryAdapterInfo(&q);
-        if (wcsstr(umd.UmdFileName, L"MwGpu")) ad = info[i].hAdapter;
+        if (wcsstr(umd.UmdFileName, L"gpu-probe")) ad = info[i].hAdapter;
     }
     D3DKMT_CREATEDEVICE d = { 0 }; d.hAdapter = ad;
     if (!ad || D3DKMTCreateDevice(&d) < 0) { printf("no device\n"); return NULL; }

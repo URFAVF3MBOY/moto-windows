@@ -3,7 +3,7 @@ from offreg_mwtouch import off, H, ck, key, setv, REG_SZ, REG_EXPAND_SZ, REG_DWO
 
 DISPLAY = "{4d36e968-e325-11ce-bfc1-08002be10318}"
 src, dst, svc, hid, desc = sys.argv[1:6]
-umd = sys.argv[6] if len(sys.argv) > 6 else "MwGpuUmd.dll"
+umd = sys.argv[6] if len(sys.argv) > 6 else "gpud3d.dll"
 hive = H()
 ck(off.OROpenHive(ctypes.c_wchar_p(src), ctypes.byref(hive)), "open hive")
 

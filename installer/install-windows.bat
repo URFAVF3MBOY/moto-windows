@@ -226,7 +226,7 @@ if exist "%DRIVERS%\" for /r "%DRIVERS%" %%F in (*.inf) do set "HAVE_DRV=1"
 if defined HAVE_DRV (
   "%DISM%" /Image:%WIN%:\ /Add-Driver /Driver:"%DRIVERS%" /Recurse /ForceUnsigned || goto :fail
 ) else (
-  echo   No .inf files in "%DRIVERS%" - Windows will not find its disk without MwUfs.
+  echo   No .inf files in "%DRIVERS%" - Windows will not find its disk without ufs.
   goto :fail
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%setup\offline.ps1" -Win %WIN% -Adb "%ADB%" -Dism "%DISM%" || goto :fail

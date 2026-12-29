@@ -165,7 +165,7 @@ mw_umd_flags(void)
    if (GetEnvironmentVariableA("MW_UMD", e, sizeof(e)) && e[0]) {
       v = strtoul(e, NULL, 16);
    } else {
-      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\MwGpuKmd", "MwUmd", RRF_RT_REG_DWORD, NULL, &v, &n))
+      if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "MwUmd", RRF_RT_REG_DWORD, NULL, &v, &n))
          v = 0;
       if (!mw_is_dwm())
          v >>= 4;

@@ -1,10 +1,10 @@
-name: Build MwGpuKmd (WDDM, ARM64)
+name: Build gpu (WDDM, ARM64)
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["drivers/MwGpuKmd/**", "drivers/MwGpu/GpuFw.c", "drivers/MwGpu/GpuMem.c", "drivers/MwGpu/GpuJob.c", "drivers/MwGpu/GpuReplay.c", "drivers/MwGpu/GpuRender.c", "drivers/MwGpu/ddk/**", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwGpuDxe/GpuCore.c", ".github/workflows/build-gpukmd.yml", "tools/gpu/kmttest/**"]
+    paths: ["drivers/gpu/**", "drivers/gpu-probe/GpuFw.c", "drivers/gpu-probe/GpuMem.c", "drivers/gpu-probe/GpuJob.c", "drivers/gpu-probe/GpuReplay.c", "drivers/gpu-probe/GpuRender.c", "drivers/gpu-probe/ddk/**", "uefi/Platforms/Motorola/cancunnPkg/Drivers/MwGpuDxe/GpuCore.c", ".github/workflows/build-gpukmd.yml", "tools/gpu/kmttest/**"]
 
 jobs:
   build:
@@ -12,8 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
-      - name: Build MwGpuKmd (test-signed)
-        run: msbuild drivers\MwGpuKmd\MwGpuKmd.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m /v:minimal
+      - name: Build gpu (test-signed)
+        run: msbuild drivers\gpu\gpu.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SkipPackageVerification=true /m /v:minimal
       - name: Build kmttest (D3DKMT page table test, ARM64)
         shell: cmd
         run: |
@@ -23,10 +23,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory out | Out-Null
-          Get-ChildItem drivers\MwGpuKmd\ARM64\Release -Recurse -File -Include *.sys, *.pdb, *.cer, *.inf, *.cat | Copy-Item -Destination out
+          Get-ChildItem drivers\gpu\ARM64\Release -Recurse -File -Include *.sys, *.pdb, *.cer, *.inf, *.cat | Copy-Item -Destination out
           Copy-Item kmttest.exe out
           Get-ChildItem out
       - uses: actions/upload-artifact@v4
         with:
-          name: MwGpuKmd-arm64
+          name: gpu-arm64
           path: out/

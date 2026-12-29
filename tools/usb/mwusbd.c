@@ -461,8 +461,8 @@ static void run(void)
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
     for (int i = 0; i < MWUSB_CHANS; i++) chs[i] = INVALID_SOCKET;
     build_msos();
-    HANDLE h = CreateFileA("\\\\.\\MwUsbIo", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) { lg("open MwUsbIo failed: %lu", GetLastError()); return; }
+    HANDLE h = CreateFileA("\\\\.\\usbio", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { lg("open usbio failed: %lu", GetLastError()); return; }
     U = map(h, 0x11210000, 0x10000);
     PHY = map(h, 0x11e40000, 0x1000);
     PERI = map(h, 0x11036000, 0x1000);

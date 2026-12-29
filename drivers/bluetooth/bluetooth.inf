@@ -1,0 +1,51 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = bluetooth.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+bluetooth.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = bluetooth_Inst, ACPI\MWBL0001
+
+[bluetooth_Inst.NT]
+CopyFiles = bluetooth_Files
+
+[bluetooth_Files]
+bluetooth.sys
+
+[bluetooth_Inst.NT.Services]
+AddService = bluetooth, 0x00000002, bluetooth_Svc
+
+[bluetooth_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\bluetooth.sys
+
+[bluetooth_Inst.NT.Wdf]
+KmdfService = bluetooth, bluetooth_wdfsect
+
+[bluetooth_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek Bluetooth Interface"
+Disk = "moto-windows driver disk"

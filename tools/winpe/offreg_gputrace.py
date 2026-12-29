@@ -13,7 +13,7 @@ on = mode in ("on", "pe")
 pe = mode == "pe"
 hive = H()
 ck(off.OROpenHive(ctypes.c_wchar_p(src), ctypes.byref(hive)), "open hive")
-setv(key(hive, r"ControlSet001\Services\MwGpuKmd"), "Start", REG_DWORD, 3 if on else 4)
+setv(key(hive, r"ControlSet001\Services\gpu"), "Start", REG_DWORD, 3 if on else 4)
 setv(key(hive, r"ControlSet001\Control\GraphicsDrivers"), "DisableAutoAcpiPostDeivce", REG_DWORD, 1)
 s = key(hive, r"ControlSet001\Control\WMI\Autologger\MwGpuTrace")
 setv(s, "Start", REG_DWORD, 1 if on else 0)

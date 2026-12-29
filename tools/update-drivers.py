@@ -5,16 +5,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 AUTO, MANUAL = ROOT / "installer/drivers", ROOT / "installer/drivers-manual"
 WANT = {
     "build-touch-driver.yml": {
-        "MwUfs-arm64": (AUTO / "MwUfs", None), "MwTouch-arm64": (AUTO / "MwTouch", None),
-        "MwBattery-arm64": (AUTO / "MwBattery", None), "MwButtons-arm64": (AUTO / "MwButtons", None), "MwHid-arm64": (AUTO / "MwHid", None), "MwBt-arm64": (AUTO / "MwBt", None),
-        "MwSd-arm64": (MANUAL / "MwSd", None),
-        "MwWifiCx-arm64": (MANUAL / "MwWifiCx", None), "MwPep-arm64": (MANUAL / "MwPep", None),
-        "MwAudio-arm64": (MANUAL / "MwAudio", None)},
-    "build-mdm.yml": {"MwMdm-arm64": (MANUAL / "MwMdm", None)},
-    "build-gpukmd.yml": {"MwGpuKmd-arm64": (MANUAL / "MwGpuKmd", None)},
+        "ufs-arm64": (AUTO / "ufs", None), "touch-arm64": (AUTO / "touch", None),
+        "battery-arm64": (AUTO / "battery", None), "buttons-arm64": (AUTO / "buttons", None), "usbinput-arm64": (AUTO / "usbinput", None), "bluetooth-arm64": (AUTO / "bluetooth", None),
+        "sdcard-arm64": (MANUAL / "sdcard", None),
+        "wifi-arm64": (MANUAL / "wifi", None), "cpu-arm64": (MANUAL / "cpu", None),
+        "audio-arm64": (MANUAL / "audio", None)},
+    "build-mdm.yml": {"lte-arm64": (MANUAL / "lte", None)},
+    "build-gpukmd.yml": {"gpu-arm64": (MANUAL / "gpu", None)},
     "build-mesa-umd.yml": {
-        "mesa-d3d10umd-arm64": (MANUAL / "MwGpuUmd", {"libgallium_d3d10.dll": "MwGpuUmdA.dll", "libgallium_wgl.dll": "MwGpuGlA.dll"}),
-        "mesa-d3d10umd-arm64ec": (MANUAL / "MwGpuUmd", {"libgallium_d3d10.dll": "MwGpuUmdX.dll", "libgallium_wgl.dll": "MwGpuGlX.dll"})},
+        "mesa-d3d10umd-arm64": (MANUAL / "gpud3d", {"libgallium_d3d10.dll": "gpud3dA.dll", "libgallium_wgl.dll": "gpuglA.dll"}),
+        "mesa-d3d10umd-arm64ec": (MANUAL / "gpud3d", {"libgallium_d3d10.dll": "gpud3dX.dll", "libgallium_wgl.dll": "gpuglX.dll"})},
 }
 
 def gh(*a):
@@ -46,8 +46,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 FILES = ROOT / "installer/files"
 LOCAL = {"build-out/andload/pvr_vk.dll": "pvr_vk.dll", "build-out/andload-ec/pvr_vkx.dll": "pvr_vkx.dll",
-         "build-out/forward/MwGpuUmd.dll": "MwGpuUmd.dll", "build-out/forward/MwGpuGl.dll": "MwGpuGl.dll",
-         "build-out/usb/ci/MwUsbIo.sys": "usb/MwUsbIo.sys",
+         "build-out/forward/gpud3d.dll": "gpud3d.dll", "build-out/forward/gpugl.dll": "gpugl.dll",
+         "build-out/usb/ci/usbio.sys": "usb/usbio.sys",
          "build-out/usb/mwusbd.exe": "usb/mwusbd.exe", "build-out/usb/mwagent.exe": "usb/mwagent.exe", "build-out/usb/mwvnc.exe": "usb/mwvnc.exe",
          "build-out/usb/mwhost.exe": "usb/mwhost.exe"}
 (FILES / "usb").mkdir(parents=True, exist_ok=True)

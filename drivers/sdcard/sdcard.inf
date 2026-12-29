@@ -1,0 +1,50 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = sdcard.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+sdcard.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = sdcard_Inst, ACPI\MWSD0001
+
+[sdcard_Inst.NT]
+CopyFiles = sdcard_Files
+
+[sdcard_Files]
+sdcard.sys
+
+[sdcard_Inst.NT.Services]
+AddService = sdcard, 0x00000002, sdcard_Svc
+
+[sdcard_Svc]
+DisplayName    = %Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\sdcard.sys
+LoadOrderGroup = SCSI miniport
+AddReg         = sdcard_Svc_AddReg
+
+[sdcard_Svc_AddReg]
+HKR, "Parameters", "BusType", 0x00010001, 0x0000000C
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Disk = "moto-windows driver disk"
+Desc = "MediaTek SD Host Controller"

@@ -132,7 +132,7 @@ mw_tex_register(const void *tokens, const unsigned char *map, int conflict)
    if (!tokens)
       return;
    if (conflict && told++ < 20)
-      fprintf(stderr, "MwGpuUmd: a shader samples one texture with two samplers: the first is used\n");
+      fprintf(stderr, "gpud3d: a shader samples one texture with two samplers: the first is used\n");
    unsigned h = (unsigned)(((uintptr_t)tokens >> 4) % MW_TEX_MAPS), free = ~0u;
    simple_mtx_lock(&mw_tex_mtx);
    for (unsigned i = 0; i < MW_TEX_MAPS; i++) {
@@ -145,7 +145,7 @@ mw_tex_register(const void *tokens, const unsigned char *map, int conflict)
       mw_tex_maps[free].tokens = tokens;
       memcpy(mw_tex_maps[free].map, map, MW_TEX_SLOTS);
    } else if (told++ < 20) {
-      fprintf(stderr, "MwGpuUmd: texture/sampler table full\n");
+      fprintf(stderr, "gpud3d: texture/sampler table full\n");
    }
    simple_mtx_unlock(&mw_tex_mtx);
 }

@@ -30,8 +30,8 @@ MwWifiEntry (
   }
   CopyMem (Mark, "MWWIFIDN", 8);
   WriteBackDataCacheRange (Mark, 32);
-  DEBUG ((EFI_D_WARN, "MwWifi: CONNSYS probe, mode %u\n", (UINT32)Mode));
+  DEBUG ((EFI_D_WARN, "wifi-probe: CONNSYS probe, mode %u\n", (UINT32)Mode));
   Probe (Mode);
-  DEBUG ((EFI_D_WARN, "MwWifi: done\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: done\n"));
   return EFI_SUCCESS;
 }

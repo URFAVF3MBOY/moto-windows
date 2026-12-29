@@ -7,8 +7,8 @@ cd /d "%O%"
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm64 >nul 2>nul
 cl /nologo /c /Foa.obj "%S%empty.c" || exit /b 1
 cl /nologo /c /arm64EC /Fox.obj "%S%empty.c" || exit /b 1
-call :one umd MwGpuUmd || exit /b 1
-call :one gl MwGpuGl || exit /b 1
+call :one umd gpud3d || exit /b 1
+call :one gl gpugl || exit /b 1
 exit /b 0
 :one
 lib /nologo /machine:arm64ec "/def:%S%%1-x64.def" /out:x.lib /ignore:4104 || exit /b 1

@@ -23,10 +23,10 @@ function Get-Package {
 }
 
 if ($Rescue) {
-    foreach ($p in Get-Package) { if ($p.Name -in "MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm") { Invoke-Dism /Remove-Driver "/Driver:$($p.Inf)" | Out-Null; "out: $($p.Name)" } }
+    foreach ($p in Get-Package) { if ($p.Name -in "wifi", "sdcard", "gpu", "audio", "lte") { Invoke-Dism /Remove-Driver "/Driver:$($p.Inf)" | Out-Null; "out: $($p.Name)" } }
     Use-Hive SYSTEM {
         param($h)
-        foreach ($s in "MwPep", "MwGpuKmd", "MwWifiCx", "wificxsampleclientkm", "MwSd", "MwAudio", "MwBt", "MwMdm", "MwUsbIo", "mwusbd", "mwhost") {
+        foreach ($s in "cpu", "gpu", "wifi", "wificxsampleclientkm", "sdcard", "audio", "bluetooth", "lte", "usbio", "mwusbd", "mwhost") {
             if (Test-Path "Registry::$h\ControlSet001\Services\$s") { Set-Dword "$h\ControlSet001\Services\$s" Start 4; "off: $s" }
         }
     }
@@ -34,15 +34,15 @@ if ($Rescue) {
 }
 
 $manual = "$root\drivers-manual"
-$have = @("MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm", "MwPep" | Where-Object { (Test-Path "$manual\$_\$_.sys") -and ($_ -eq "MwPep" -or (Test-Path "$manual\$_\$_.inf")) })
-if ($have -contains "MwGpuKmd") {
-    $gpu = @("MwGpuUmdA.dll", "MwGpuUmdX.dll", "MwGpuGlA.dll", "MwGpuGlX.dll" | ForEach-Object { "$manual\MwGpuUmd\$_" }) +
-           ("MwGpuUmd.dll", "MwGpuGl.dll", "pvr_vk.dll", "pvr_vkx.dll" | ForEach-Object { "$root\files\$_" })
+$have = @("wifi", "sdcard", "gpu", "audio", "lte", "cpu" | Where-Object { (Test-Path "$manual\$_\$_.sys") -and ($_ -eq "cpu" -or (Test-Path "$manual\$_\$_.inf")) })
+if ($have -contains "gpu") {
+    $gpu = @("gpud3dA.dll", "gpud3dX.dll", "gpuglA.dll", "gpuglX.dll" | ForEach-Object { "$manual\gpud3d\$_" }) +
+           ("gpud3d.dll", "gpugl.dll", "pvr_vk.dll", "pvr_vkx.dll" | ForEach-Object { "$root\files\$_" })
     $need = $gpu + ("vulkan-1.dll", "fill.bin" | ForEach-Object { "$root\files\$_" })
     $miss = @($need | Where-Object { -not (Test-Path $_) })
-    if ($miss) { "  GPU driver left out, missing: $($miss -join ', ')"; $have = @($have | Where-Object { $_ -ne "MwGpuKmd" }) }
+    if ($miss) { "  GPU driver left out, missing: $($miss -join ', ')"; $have = @($have | Where-Object { $_ -ne "gpu" }) }
 }
-"MwWifiCx", "MwSd", "MwGpuKmd", "MwAudio", "MwMdm", "MwPep" | Where-Object { $have -notcontains $_ } | ForEach-Object { "  not here, left out: $_" }
+"wifi", "sdcard", "gpu", "audio", "lte", "cpu" | Where-Object { $have -notcontains $_ } | ForEach-Object { "  not here, left out: $_" }
 
 function Copy-FromPhone($file, $out) {
     $t = "/data/local/tmp/mw/pull.tmp"
@@ -52,19 +52,19 @@ function Copy-FromPhone($file, $out) {
     & $Adb shell "su -c 'rm -f $t'"
 }
 
-if ($have -contains "MwAudio") {
+if ($have -contains "audio") {
     $acf = Join-Path ([IO.Path]::GetTempPath()) "mw-aw883xx_acf.bin"
     try {
         Copy-FromPhone /vendor/firmware/aw883xx_acf.bin $acf
-        & "$here\ampfile.ps1" -Acf $acf -Out "$sys\drivers\MwAudio.bin"
-    } catch { "  sound left out: $_"; $have = @($have | Where-Object { $_ -ne "MwAudio" }) }
+        & "$here\ampfile.ps1" -Acf $acf -Out "$sys\drivers\audio.bin"
+    } catch { "  sound left out: $_"; $have = @($have | Where-Object { $_ -ne "audio" }) }
     finally { Remove-Item $acf -ErrorAction SilentlyContinue }
 }
-if ($have -contains "MwMdm") {
+if ($have -contains "lte") {
     try { & "$here\modem.ps1" -Win $W -Adb $Adb }
-    catch { "  mobile data left out: $_"; $have = @($have | Where-Object { $_ -ne "MwMdm" }) }
+    catch { "  mobile data left out: $_"; $have = @($have | Where-Object { $_ -ne "lte" }) }
 }
-if ($have -contains "MwGpuKmd") {
+if ($have -contains "gpu") {
     New-Item -ItemType Directory -Force "$sys\pvr" | Out-Null
     $from = [ordered]@{ "/vendor/lib64/libsrv_um.so" = "pvr"; "/vendor/lib64/libusc.so" = "pvr"; "/vendor/lib64/libufwriter.so" = "pvr"
                         "/vendor/lib64/hw/vulkan.mtk.so" = "pvr"; "/system/lib64/libc++.so" = "pvr"; "/vendor/firmware/rgx.sh" = "pvr"; "/vendor/firmware/rgx.fw" = "drivers" }
@@ -80,13 +80,13 @@ if ($have -contains "MwGpuKmd") {
     & icacls.exe "$W\mwgpu\logs" /setintegritylevel "(OI)(CI)low" | Out-Null
 }
 foreach ($d in $have) {
-    if ($d -eq "MwPep") { Copy-Item "$manual\$d\$d.sys" "$sys\drivers\" -Force }
+    if ($d -eq "cpu") { Copy-Item "$manual\$d\$d.sys" "$sys\drivers\" -Force }
     else { Invoke-Dism /Add-Driver "/Driver:$manual\$d\$d.inf" /ForceUnsigned | Out-Null }
     "  built in: $d"
 }
 
 $btNv = $btAddr = $null
-if (Test-Path "$root\drivers\MwBt\MwBt.sys") {
+if (Test-Path "$root\drivers\bluetooth\bluetooth.sys") {
     $t = Join-Path ([IO.Path]::GetTempPath()) "mw-bt.bin"
     try {
         Copy-FromPhone /mnt/vendor/nvdata/APCFG/APRDEB/BT_Addr $t
@@ -99,11 +99,11 @@ if (Test-Path "$root\drivers\MwBt\MwBt.sys") {
 }
 
 $usb = "$root\files\usb"
-$haveUsb = Test-Path "$usb\MwUsbIo.sys"
+$haveUsb = Test-Path "$usb\usbio.sys"
 if ($haveUsb) {
     New-Item -ItemType Directory -Force "$W\mwgpu\logs" | Out-Null
     Copy-Item "$usb\*.exe" "$W\mwgpu\" -Force
-    Copy-Item "$usb\MwUsbIo.sys" "$sys\drivers\" -Force
+    Copy-Item "$usb\usbio.sys" "$sys\drivers\" -Force
 }
 
 Use-Hive SYSTEM {
@@ -111,12 +111,12 @@ Use-Hive SYSTEM {
     $c = "$h\ControlSet001"
     Set-Dword "$c\Control\TimeZoneInformation" RealTimeIsUniversal 1
     Set-Dword "$c\Control\BitLocker" PreventDeviceEncryption 1
-    if ($have -contains "MwGpuKmd") { Set-Dword "$c\Control\GraphicsDrivers" DisableAutoAcpiPostDeivce 0 }
-    if ($have -contains "MwPep") {
-        $s = "$c\Services\MwPep"
+    if ($have -contains "gpu") { Set-Dword "$c\Control\GraphicsDrivers" DisableAutoAcpiPostDeivce 0 }
+    if ($have -contains "cpu") {
+        $s = "$c\Services\cpu"
         Set-Dword $s Type 1; Set-Dword $s Start 0; Set-Dword $s ErrorControl 0
         Invoke-Reg add $s /v Group /t REG_SZ /d "Boot Bus Extender" /f
-        Invoke-Reg add $s /v ImagePath /t REG_EXPAND_SZ /d "System32\drivers\MwPep.sys" /f
+        Invoke-Reg add $s /v ImagePath /t REG_EXPAND_SZ /d "System32\drivers\cpu.sys" /f
         Invoke-Reg add $s /v DisplayName /t REG_SZ /d "MediaTek CPU Performance Control" /f
         Set-Dword "$s\Parameters" Stage 5; Set-Dword "$s\Parameters" Flags 6; Set-Dword "$s\Parameters" Governor 0
         $p = "$c\Control\Power\User\PowerSchemes\381b4222-f694-41f0-9685-ff5bb260df2e\54533251-82be-4824-96c1-47b60b740d00"
@@ -124,12 +124,12 @@ Use-Hive SYSTEM {
         try { foreach ($g in $loads.Keys) { foreach ($n in "ACSettingIndex", "DCSettingIndex") { Set-Dword "$p\$g" $n $loads[$g] } } }
         catch { "  processor heat setting left out ($_)" }
     }
-    if ($btNv) { Invoke-Reg add "$c\Services\MwBt\Parameters" /v Nvram /t REG_BINARY /d $btNv /f }
-    if ($btAddr) { Invoke-Reg add "$c\Services\MwBt\Parameters" /v Address /t REG_BINARY /d $btAddr /f }
+    if ($btNv) { Invoke-Reg add "$c\Services\bluetooth\Parameters" /v Nvram /t REG_BINARY /d $btNv /f }
+    if ($btAddr) { Invoke-Reg add "$c\Services\bluetooth\Parameters" /v Address /t REG_BINARY /d $btAddr /f }
     if ($haveUsb) {
-        $s = "$c\Services\MwUsbIo"
+        $s = "$c\Services\usbio"
         Set-Dword $s Type 1; Set-Dword $s Start 2; Set-Dword $s ErrorControl 1
-        Invoke-Reg add $s /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\drivers\MwUsbIo.sys" /f
+        Invoke-Reg add $s /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\drivers\usbio.sys" /f
         Invoke-Reg add $s /v DisplayName /t REG_SZ /d "MediaTek USB Controller" /f
         $names = @{ mwusbd = "MediaTek USB Device Service"; mwhost = "MediaTek USB Host Service"; mwagent = "Remote Command Service"; mwvnc = "Remote Display Service" }
         foreach ($e in "mwusbd", "mwagent", "mwvnc", "mwhost") {
@@ -140,7 +140,7 @@ Use-Hive SYSTEM {
             Invoke-Reg add $s /v DisplayName /t REG_SZ /d $names[$e] /f
             Invoke-Reg add $s /v ObjectName /t REG_SZ /d LocalSystem /f
         }
-        foreach ($e in "mwusbd", "mwhost") { if (Test-Path "Registry::$c\Services\$e") { Invoke-Reg add "$c\Services\$e" /v DependOnService /t REG_MULTI_SZ /d MwUsbIo /f } }
+        foreach ($e in "mwusbd", "mwhost") { if (Test-Path "Registry::$c\Services\$e") { Invoke-Reg add "$c\Services\$e" /v DependOnService /t REG_MULTI_SZ /d usbio /f } }
         "  USB link to this PC: on"
     }
 }

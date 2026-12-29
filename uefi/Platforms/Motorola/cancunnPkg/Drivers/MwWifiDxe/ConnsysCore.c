@@ -49,7 +49,7 @@ STATIC
 VOID
 Show (CONST CHAR8 *Name, UINTN A)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a %08x = %08x\n", Name, (UINT32)A, R (A)));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a %08x = %08x\n", Name, (UINT32)A, R (A)));
 }
 
 STATIC
@@ -60,12 +60,12 @@ Poll (CONST CHAR8 *Name, UINTN A, UINTN Bit, UINT32 Want, UINTN Tries, UINTN Us)
   for (UINTN i = 0; i <= Tries; i++) {
     V = R (A);
     if (((V >> Bit) & 1) == Want) {
-      DEBUG ((EFI_D_WARN, "MwWifi:   %a ok after %u (%08x)\n", Name, (UINT32)i, V));
+      DEBUG ((EFI_D_WARN, "wifi-probe:   %a ok after %u (%08x)\n", Name, (UINT32)i, V));
       return TRUE;
     }
     MicroSecondDelay (Us);
   }
-  DEBUG ((EFI_D_ERROR, "MwWifi:   %a TIMEOUT (%08x)\n", Name, V));
+  DEBUG ((EFI_D_ERROR, "wifi-probe:   %a TIMEOUT (%08x)\n", Name, V));
   return FALSE;
 }
 
@@ -74,7 +74,7 @@ BOOLEAN
 ProtOff (CONST CHAR8 *Name, UINTN En, UINTN Rdy, UINTN Bit)
 {
   MmioWrite32 (En + 8, 1u << Bit);
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a: EN %08x\n", Name, R (En)));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a: EN %08x\n", Name, R (En)));
   return Poll (Name, Rdy, Bit, 0, 10, 500);
 }
 
@@ -90,7 +90,7 @@ STATIC
 VOID
 DumpAp (CONST CHAR8 *When)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi: --- %a ---\n", When));
+  DEBUG ((EFI_D_WARN, "wifi-probe: --- %a ---\n", When));
   Show ("GPIO_MODE23     ", GPIO_MODE23);
   Show ("GPIO_MODE24     ", GPIO_MODE24);
   Show ("IOCFG_RT DRV0   ", IOCFG_RT_DRV0);
@@ -122,7 +122,7 @@ STATIC
 VOID
 ConnPowerOff (BOOLEAN Readable)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi: power off\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: power off\n"));
   Wm (RGU_VCORE_SWRST, 0x88000020, 0xFF000020);
   if (Readable) {
     MmioAnd32 (CONN_HIF_CFG_RSV, ~(UINT32)BIT7);
@@ -174,14 +174,14 @@ CopyPatches (VOID)
     UINT32 Len  = mPatchSize[i] > 48 ? mPatchSize[i] - 48 : 0;
     Src[15] = 0;
     if (Len == 0 || Len > SIZE_1MB || (Addr >> 24) != 0xF0 || Off + Len > CONN_EMI_SIZE) {
-      DEBUG ((EFI_D_ERROR, "MwWifi:   %a patch bad (addr %08x size %x)\n", Names[i], Addr, mPatchSize[i]));
+      DEBUG ((EFI_D_ERROR, "wifi-probe:   %a patch bad (addr %08x size %x)\n", Names[i], Addr, mPatchSize[i]));
       Ok = FALSE;
       continue;
     }
     UINT8 *Dst = PHYS (CONN_EMI_BASE + Off);
     CopyMem (Dst, Src + 48, Len);
     WriteBackDataCacheRange (Dst, Len);
-    DEBUG ((EFI_D_WARN, "MwWifi:   %a patch %a -> EMI +%x, %x bytes, first word %08x\n", Names[i], Src, Off, Len,
+    DEBUG ((EFI_D_WARN, "wifi-probe:   %a patch %a -> EMI +%x, %x bytes, first word %08x\n", Names[i], Src, Off, Len,
             *(UINT32 *)Dst));
   }
   return Ok;
@@ -203,7 +203,7 @@ PmifWait (UINT32 State)
     }
     MicroSecondDelay (1);
   }
-  DEBUG ((EFI_D_ERROR, "MwWifi:   PMIF timeout (sta %08x, want %u)\n", R (PMIF_STA), State));
+  DEBUG ((EFI_D_ERROR, "wifi-probe:   PMIF timeout (sta %08x, want %u)\n", R (PMIF_STA), State));
   return FALSE;
 }
 
@@ -244,14 +244,14 @@ PmicSet (CONST CHAR8 *Name, UINT32 Sid, UINT32 Addr, UINT32 Clear, UINT32 Set)
     return;
   }
   PmicWrite (Sid, Addr, ((UINT32)Old & ~Clear) | Set);
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a sid %u %04x: %02x -> %02x\n", Name, Sid, Addr, Old, PmicRead (Sid, Addr)));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a sid %u %04x: %02x -> %02x\n", Name, Sid, Addr, Old, PmicRead (Sid, Addr)));
 }
 
 STATIC
 VOID
 AdieRails (VOID)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi: 0b A-die rails (PMIC over SPMI), chip ids %02x %02x\n", PmicRead (4, 0xB), PmicRead (5, 0xB)));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 0b A-die rails (PMIC over SPMI), chip ids %02x %02x\n", PmicRead (4, 0xB), PmicRead (5, 0xB)));
   PmicWrite (9, 0x39E, 0x7A);
   PmicWrite (9, 0x39F, 0x99);
   PmicSet ("vrfck1 voter", 9, 0x1C92, 0xF, 0x0);
@@ -267,7 +267,7 @@ AdieRails (VOID)
   PmicSet ("VCN33_1 rc op", 5, 0x1C45, 0, 0x03);
   PmicSet ("VCN33_1 en   ", 5, 0x1C3F, 0x2, 0x1);
   MicroSecondDelay (300);
-  DEBUG ((EFI_D_WARN, "MwWifi:   status VRFIO18 %02x VCN33_1 %02x\n", PmicRead (4, 0x1BD1), PmicRead (5, 0x1C43)));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   status VRFIO18 %02x VCN33_1 %02x\n", PmicRead (4, 0x1BD1), PmicRead (5, 0x1C43)));
 }
 
 STATIC
@@ -286,7 +286,7 @@ AdieId (VOID)
   }
   UINT32 Rd = R (RF_SPI + 0x58);
   MmioAnd32 (CONN_ON_ADIE_CTL, ~(UINT32)BIT0);
-  DEBUG ((EFI_D_WARN, "MwWifi:   A-die id %04x (RDAT %08x, SPI status %08x) %a\n", Rd >> 16, Rd, R (RF_SPI),
+  DEBUG ((EFI_D_WARN, "wifi-probe:   A-die id %04x (RDAT %08x, SPI status %08x) %a\n", Rd >> 16, Rd, R (RF_SPI),
           (Rd >> 16) == 0x6631 ? "OK" : "no answer (rails off?)"));
 }
 
@@ -311,7 +311,7 @@ LogBytes (CONST CHAR8 *What, CONST UINT8 *B, UINTN N)
 {
   CHAR8 Line[3 * 32 + 1];
   UINTN Max = N > 128 ? 128 : N;
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a (%u bytes)\n", What, (UINT32)N));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a (%u bytes)\n", What, (UINT32)N));
   for (UINTN o = 0; o < Max; o += 32) {
     UINTN k = 0;
     for (UINTN i = o; i < Max && i < o + 32; i++) {
@@ -319,7 +319,7 @@ LogBytes (CONST CHAR8 *What, CONST UINT8 *B, UINTN N)
       Line[k++] = H[B[i] >> 4]; Line[k++] = H[B[i] & 15]; Line[k++] = ' ';
     }
     Line[k] = 0;
-    DEBUG ((EFI_D_WARN, "MwWifi:     %a\n", Line));
+    DEBUG ((EFI_D_WARN, "wifi-probe:     %a\n", Line));
   }
 }
 
@@ -419,7 +419,7 @@ StpRecv (UINT8 *Type, UINT8 *P, UINTN Max, UINTN TimeoutUs)
       continue;
     }
     if (H[3] != 0 && H[3] != (UINT8)(H[0] + H[1] + H[2])) {
-      DEBUG ((EFI_D_WARN, "MwWifi:   stp: bad header %02x %02x %02x %02x\n", H[0], H[1], H[2], H[3]));
+      DEBUG ((EFI_D_WARN, "wifi-probe:   stp: bad header %02x %02x %02x %02x\n", H[0], H[1], H[2], H[3]));
       CopyMem (H, H + 1, 3);
       n = 3;
       continue;
@@ -431,7 +431,7 @@ StpRecv (UINT8 *Type, UINT8 *P, UINTN Max, UINTN TimeoutUs)
     }
     for (UINTN i = 0; i < Len + 2; i++) {
       if ((c = BtifGet (10000)) < 0) {
-        DEBUG ((EFI_D_ERROR, "MwWifi:   stp: frame cut after %u of %u bytes\n", (UINT32)i, (UINT32)Len));
+        DEBUG ((EFI_D_ERROR, "wifi-probe:   stp: frame cut after %u of %u bytes\n", (UINT32)i, (UINT32)Len));
         return -1;
       }
       if (i < Max) {
@@ -462,9 +462,9 @@ WmtCmd (CONST CHAR8 *Name, CONST UINT8 *Cmd, UINTN Len, UINTN TimeoutUs)
       LogBytes (Name, mRx, (UINTN)N);
       return N;
     }
-    DEBUG ((EFI_D_WARN, "MwWifi:   (type %u frame, %u bytes)\n", Type, (UINT32)N));
+    DEBUG ((EFI_D_WARN, "wifi-probe:   (type %u frame, %u bytes)\n", Type, (UINT32)N));
   }
-  DEBUG ((EFI_D_ERROR, "MwWifi:   %a: no answer\n", Name));
+  DEBUG ((EFI_D_ERROR, "wifi-probe:   %a: no answer\n", Name));
   return -1;
 }
 
@@ -492,11 +492,11 @@ WmtInit (VOID)
   STATIC CONST UINT8 Cal[]      = { 0x01, 0x14, 0x01, 0x00, 0x01 };
   INT32 c;
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 9 BTIF + WMT init\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 9 BTIF + WMT init\n"));
   MmioWrite32 (PERAO_CG0_CLR, BIT9 | BIT28);
   MicroSecondDelay (10);
   if ((R (PERAO_CG0_STA) & BIT9) != 0) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   BTIF clock still gated, not touching BTIF\n"));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   BTIF clock still gated, not touching BTIF\n"));
     return FALSE;
   }
   MmioWrite32 (BTIF_FAKELCR, 0);
@@ -509,7 +509,7 @@ WmtInit (VOID)
   MmioOr32 (BTIF_FIFOCTRL, BIT2);
   MmioAnd32 (BTIF_FIFOCTRL, ~(UINT32)BIT2);
   while ((c = BtifGet (20000)) >= 0) {
-    DEBUG ((EFI_D_WARN, "MwWifi:   stray rx %02x\n", c));
+    DEBUG ((EFI_D_WARN, "wifi-probe:   stray rx %02x\n", c));
   }
 
   mFull = FALSE;
@@ -526,7 +526,7 @@ WmtInit (VOID)
       return FALSE;
     }
   }
-  DEBUG ((EFI_D_WARN, "MwWifi: 10 RF calibration (Android: ~1.1 s)\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 10 RF calibration (Android: ~1.1 s)\n"));
   if (WmtCmd ("calibration", Cal, sizeof (Cal), 5000000) < 0) {
     return FALSE;
   }
@@ -535,7 +535,7 @@ WmtInit (VOID)
       return FALSE;
     }
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   WMT init done\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   WMT init done\n"));
   return TRUE;
 }
 
@@ -664,17 +664,17 @@ WfdmaSetup (VOID)
     { 0x60d0, 0x11110000 }, { 0x602c, 0 }, { 0x6030, 0 }, { 0x6034, 0 }, { 0x6038, 0 }, { 0x603c, 0 },
     { 0x6040, 0 }, { 0x6044, 0 }, { 0x6048, 0 }, { 0x604c, 0 }, { 0x6050, 0 }, { 0x6054, 0 }, { 0x6058, 0 },
   };
-  DEBUG ((EFI_D_WARN, "MwWifi:   driver own: HOST_CSR 7000 %08x\n", R (WF (0x7000))));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   driver own: HOST_CSR 7000 %08x\n", R (WF (0x7000))));
   WfW (0x7008, 1);
   WfW (0x7000, 2);
   for (UINTN i = 0; i < 20; i++) {
     MicroSecondDelay (1000);
-    DEBUG ((EFI_D_WARN, "MwWifi:     7000 %08x\n", R (WF (0x7000))));
+    DEBUG ((EFI_D_WARN, "wifi-probe:     7000 %08x\n", R (WF (0x7000))));
     if (i >= 3 && R (WF (0x7000)) == R (WF (0x7000))) {
       break;
     }
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   40a8 %08x, 0x18000000 %08x\n", R (WF (0x40a8)), R (WF (0))));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   40a8 %08x, 0x18000000 %08x\n", R (WF (0x40a8)), R (WF (0))));
   WfW (0x40a8, 0x13);
   WfW (0x80d0, 0x800000);
   for (UINTN i = 0; i < ARRAY_SIZE (Shdl); i++) {
@@ -717,7 +717,7 @@ WfdmaSetup (VOID)
   WfW (0x4264, 0x20002);
   WfW (0x40a8, 0x13);
   WfW (0x4208, 0x54001a75);
-  DEBUG ((EFI_D_WARN, "MwWifi:   WFDMA GLO_CFG %08x, TX3 base %08x cnt %u, RX1 base %08x\n", R (WF (0x4208)),
+  DEBUG ((EFI_D_WARN, "wifi-probe:   WFDMA GLO_CFG %08x, TX3 base %08x cnt %u, RX1 base %08x\n", R (WF (0x4208)),
           R (WF (0x4330)), R (WF (0x4334)), R (WF (0x4410))));
 }
 
@@ -742,7 +742,7 @@ TxSend (UINTN Ring, CONST UINT8 *P, UINTN Len)
     }
     MicroSecondDelay (1);
   }
-  DEBUG ((EFI_D_ERROR, "MwWifi:   TX%u stuck: cidx %u didx %u\n", (UINT32)Ring, mTxIdx[Ring],
+  DEBUG ((EFI_D_ERROR, "wifi-probe:   TX%u stuck: cidx %u didx %u\n", (UINT32)Ring, mTxIdx[Ring],
           R (WF (0x430c + (UINT32)Ring * 0x10))));
   return FALSE;
 }
@@ -801,7 +801,7 @@ InitCmd (UINT8 Cid, CONST VOID *Payload, UINTN Len, BOOLEAN Data, BOOLEAN WaitEv
   }
   INTN N = RxGet (1, mRx, sizeof (mRx), 500000);
   if (N < 0) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   %a: no event (RX1 cidx %u didx %u)\n", Name, R (WF (0x4418)), R (WF (0x441c))));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   %a: no event (RX1 cidx %u didx %u)\n", Name, R (WF (0x4418)), R (WF (0x441c))));
     return FALSE;
   }
   LogBytes (Name, mRx, (UINTN)N);
@@ -837,7 +837,7 @@ STATIC
 VOID
 WifiCmd (UINT8 Cid, UINT8 SetQuery, CONST VOID *Payload, UINTN Len, CONST CHAR8 *Name)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi:   cmd %02x (%a)\n", Cid, Name));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   cmd %02x (%a)\n", Cid, Name));
   if (!WifiCmdNoWait (Cid, SetQuery, Payload, Len)) {
     return;
   }
@@ -853,17 +853,17 @@ WifiCmd (UINT8 Cid, UINT8 SetQuery, CONST VOID *Payload, UINTN Len, CONST CHAR8 
         UINT32 Tag = *(UINT32 *)(mRx + o), L = *(UINT32 *)(mRx + o + 4);
         UINT8 *V = mRx + o + 8;
         if (Tag == 5) {
-          DEBUG ((EFI_D_WARN, "MwWifi:     HW: product %04x eco %u mac ip %08x bb ip %08x top ip %08x config %08x\n",
+          DEBUG ((EFI_D_WARN, "wifi-probe:     HW: product %04x eco %u mac ip %08x bb ip %08x top ip %08x config %08x\n",
                   *(UINT16 *)V, V[2], *(UINT32 *)(V + 4), *(UINT32 *)(V + 8), *(UINT32 *)(V + 12), *(UINT32 *)(V + 16)));
         } else if (Tag == 6) {
-          DEBUG ((EFI_D_WARN, "MwWifi:     SW: fw version %04x build %u branch %02x%02x%02x%02x date %02x %02x %02x %02x %02x %02x %02x %02x\n",
+          DEBUG ((EFI_D_WARN, "wifi-probe:     SW: fw version %04x build %u branch %02x%02x%02x%02x date %02x %02x %02x %02x %02x %02x %02x %02x\n",
                   *(UINT16 *)V, *(UINT16 *)(V + 2), V[4], V[5], V[6], V[7], V[8], V[9], V[10], V[11], V[12], V[13], V[14], V[15]));
         } else if (Tag == 7) {
-          DEBUG ((EFI_D_WARN, "MwWifi:     MAC address %02x:%02x:%02x:%02x:%02x:%02x\n", V[0], V[1], V[2], V[3], V[4], V[5]));
+          DEBUG ((EFI_D_WARN, "wifi-probe:     MAC address %02x:%02x:%02x:%02x:%02x:%02x\n", V[0], V[1], V[2], V[3], V[4], V[5]));
         } else if (Tag == 0x14) {
-          DEBUG ((EFI_D_WARN, "MwWifi:     A-die: product %04x eco %04x\n", *(UINT16 *)V, *(UINT16 *)(V + 2)));
+          DEBUG ((EFI_D_WARN, "wifi-probe:     A-die: product %04x eco %04x\n", *(UINT16 *)V, *(UINT16 *)(V + 2)));
         } else {
-          DEBUG ((EFI_D_WARN, "MwWifi:     tag %02x len %u: %08x %08x\n", Tag, L, L >= 4 ? *(UINT32 *)V : 0, L >= 8 ? *(UINT32 *)(V + 4) : 0));
+          DEBUG ((EFI_D_WARN, "wifi-probe:     tag %02x len %u: %08x %08x\n", Tag, L, L >= 4 ? *(UINT32 *)V : 0, L >= 8 ? *(UINT32 *)(V + 4) : 0));
         }
         o += 8 + L;
       }
@@ -878,7 +878,7 @@ WifiCmd (UINT8 Cid, UINT8 SetQuery, CONST VOID *Payload, UINTN Len, CONST CHAR8 
         UINTN L = MIN (b - a, sizeof (Str) - 1);
         CopyMem (Str, mRx + a, L);
         Str[L] = 0;
-        DEBUG ((EFI_D_WARN, "MwWifi:     +%03x \"%a\"\n", (UINT32)a, Str));
+        DEBUG ((EFI_D_WARN, "wifi-probe:     +%03x \"%a\"\n", (UINT32)a, Str));
       }
       a = b + 1;
     }
@@ -894,7 +894,7 @@ DrainEvents (UINTN TimeoutUs, BOOLEAN Quiet)
   INTN N;
   while ((N = RxGet (1, mRx, sizeof (mRx), TimeoutUs)) >= 0) {
     if (!Quiet) {
-      DEBUG ((EFI_D_WARN, "MwWifi:     event %02x len %u\n", N > 24 ? mRx[24] : 0, (UINT32)N));
+      DEBUG ((EFI_D_WARN, "wifi-probe:     event %02x len %u\n", N > 24 ? mRx[24] : 0, (UINT32)N));
     }
   }
 }
@@ -905,15 +905,15 @@ WifiInitScript (VOID)
 {
   UINT8 *S = PHYS (INIT_SRC);
   if (S == NULL || CompareMem (S, "MWWFINIT", 8) != 0) {
-    DEBUG ((EFI_D_WARN, "MwWifi:   no init script at 0x230400000 (wifiinit.bin), stopping after the firmware start\n"));
+    DEBUG ((EFI_D_WARN, "wifi-probe:   no init script at 0x230400000 (wifiinit.bin), stopping after the firmware start\n"));
     return FALSE;
   }
   UINT32 Cnt = *(UINT32 *)(S + 8), Total = *(UINT32 *)(S + 12), Off = 16;
-  DEBUG ((EFI_D_WARN, "MwWifi: 12 init script: %u commands\n", Cnt));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 12 init script: %u commands\n", Cnt));
   for (UINT32 i = 0; i < Cnt && Off + 4 <= Total; i++) {
     UINT32 L = *(UINT32 *)(S + Off);
     if (L < 64 || L > BUF_SZ || Off + 4 + L > Total) {
-      DEBUG ((EFI_D_ERROR, "MwWifi:   init script entry %u bad (len %u)\n", i, L));
+      DEBUG ((EFI_D_ERROR, "wifi-probe:   init script entry %u bad (len %u)\n", i, L));
       return FALSE;
     }
     CONST UINT8 *C = S + Off + 4;
@@ -1034,7 +1034,7 @@ WifiScan (MW_SCAN_CB Cb, VOID *Ctx)
     }
     MicroSecondDelay (10000);
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   scan: %u frames, %u access points, %a\n", (UINT32)Frames, (UINT32)mScanNSeen,
+  DEBUG ((EFI_D_WARN, "wifi-probe:   scan: %u frames, %u access points, %a\n", (UINT32)Frames, (UINT32)mScanNSeen,
           Done ? "scan done" : "no scan done event"));
   return mScanNSeen;
 }
@@ -1044,7 +1044,7 @@ VOID
 LogScanEntry (VOID *Ctx, CONST UINT8 *Bssid, CONST UINT8 *Body, UINTN BodyLen, BOOLEAN Beacon, UINT8 Channel,
               INT32 Rssi)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi:     %a %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm ssid length %u\n",
+  DEBUG ((EFI_D_WARN, "wifi-probe:     %a %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm ssid length %u\n",
           Beacon ? "beacon    " : "probe resp", Bssid[0], Bssid[1], Bssid[2], Bssid[3], Bssid[4], Bssid[5], Channel,
           Rssi, BodyLen > 13 ? Body[13] : 0));
 }
@@ -1053,7 +1053,7 @@ STATIC
 VOID
 ScanTest (VOID)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi: 13 wildcard scan\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 13 wildcard scan\n"));
   WifiScan (LogScanEntry, NULL);
 }
 
@@ -1229,7 +1229,7 @@ WaitMgmt (CONST UINT8 *Bssid, UINT8 Fc, UINTN TimeoutMs, UINTN *Len)
           if ((mRx[o] == Fc || mRx[o] == 0xC0 || mRx[o] == 0xA0) && mRx[o + 1] == 0 &&
               CompareMem (mRx + o + 4, mOwnMac, 6) == 0 && CompareMem (mRx + o + 10, Bssid, 6) == 0) {
             if (mRx[o] != Fc) {
-              DEBUG ((EFI_D_WARN, "MwWifi:     %a from the AP, reason %u\n", mRx[o] == 0xC0 ? "deauth" : "disassoc",
+              DEBUG ((EFI_D_WARN, "wifi-probe:     %a from the AP, reason %u\n", mRx[o] == 0xC0 ? "deauth" : "disassoc",
                       *(UINT16 *)(mRx + o + 24)));
               return -1;
             }
@@ -1467,7 +1467,7 @@ TxData (CONST UINT8 *Eth, UINTN Len, UINT8 Pid)
     }
     MicroSecondDelay (1);
   }
-  DEBUG ((EFI_D_ERROR, "MwWifi:   TX0 stuck: cidx %u didx %u\n", mTxIdx[0], R (WF (0x430c))));
+  DEBUG ((EFI_D_ERROR, "wifi-probe:   TX0 stuck: cidx %u didx %u\n", mTxIdx[0], R (WF (0x430c))));
   return FALSE;
 }
 
@@ -1516,11 +1516,11 @@ WifiConnect (CONST MW_BSS *B, MW_ASSOC *Res)
   ZeroMem (Res, sizeof (*Res));
   Res->Status = 0xFFFF;
   if (!mHaveMac) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   connect: own MAC unknown (no init script)\n"));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   connect: own MAC unknown (no init script)\n"));
     return FALSE;
   }
   mHtLink = MW_HT (B);
-  DEBUG ((EFI_D_WARN, "MwWifi: 14 connect: ch %u band %u, ssid length %u, %a, %u rates, %a\n", B->Channel, B->Band,
+  DEBUG ((EFI_D_WARN, "wifi-probe: 14 connect: ch %u band %u, ssid length %u, %a, %u rates, %a\n", B->Channel, B->Band,
           B->SsidLen, B->RsnLen ? "RSN" : "open", B->NRates, MW_VHT (B) ? "VHT 80 MHz" : MW_HT (B) ? "HT" : "legacy"));
   UINT8 Act[12] = { 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, MW_BMC_WLAN, 0 };
   WifiCmdNoWait (0x11, 1, Act, sizeof (Act));
@@ -1534,11 +1534,11 @@ WifiConnect (CONST MW_BSS *B, MW_ASSOC *Res)
   ChPrivilege (B, FALSE);
   INTN N = WaitEvent (0x10, 2000);
   if (N < 0 || mRx[32 + 1] != mChToken || mRx[32 + 2] != 0) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   no channel grant (%d, token %u status %u)\n", (INT32)N, N > 34 ? mRx[33] : 0,
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   no channel grant (%d, token %u status %u)\n", (INT32)N, N > 34 ? mRx[33] : 0,
             N > 34 ? mRx[34] : 0));
     return FALSE;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   channel %u granted for %u ms\n", mRx[32 + 3], *(UINT32 *)(mRx + 32 + 12)));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   channel %u granted for %u ms\n", mRx[32 + 3], *(UINT32 *)(mRx + 32 + 12)));
   StaRecord (B, 0, 0);
   DrainEvents (5000, TRUE);
 
@@ -1553,15 +1553,15 @@ WifiConnect (CONST MW_BSS *B, MW_ASSOC *Res)
       break;
     }
     if (Try == 2) {
-      DEBUG ((EFI_D_ERROR, "MwWifi:   no auth response\n"));
+      DEBUG ((EFI_D_ERROR, "wifi-probe:   no auth response\n"));
       goto Fail;
     }
   }
   if (*(UINT16 *)(mRx + o + 28) != 0) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   auth refused, status %u\n", *(UINT16 *)(mRx + o + 28)));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   auth refused, status %u\n", *(UINT16 *)(mRx + o + 28)));
     goto Fail;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   authenticated\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   authenticated\n"));
 
   MgmtHeader (F, 0x00, B->Bssid);
   *(UINT16 *)(F + 24) = (UINT16)((B->Capability & (BIT0 | BIT4 | BIT5 | BIT10)) | BIT0);
@@ -1607,7 +1607,7 @@ WifiConnect (CONST MW_BSS *B, MW_ASSOC *Res)
       break;
     }
     if (Try == 2) {
-      DEBUG ((EFI_D_ERROR, "MwWifi:   no association response\n"));
+      DEBUG ((EFI_D_ERROR, "wifi-probe:   no association response\n"));
       goto Fail;
     }
   }
@@ -1618,15 +1618,15 @@ WifiConnect (CONST MW_BSS *B, MW_ASSOC *Res)
   Res->Status = *(UINT16 *)(mRx + o + 26);
   Res->Aid = *(UINT16 *)(mRx + o + 28) & 0x3FFF;
   if (Res->Status != 0) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   association refused, status %u\n", Res->Status));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   association refused, status %u\n", Res->Status));
     goto Fail;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   associated, AID %u\n", Res->Aid));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   associated, AID %u\n", Res->Aid));
 
   BssInfo (B, TRUE);
   StaRecord (B, 2, Res->Aid);
   N = WaitEvent (0x0C, 500);
-  DEBUG ((EFI_D_WARN, "MwWifi:   STA record %a\n", N >= 0 ? "activated" : "not confirmed"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   STA record %a\n", N >= 0 ? "activated" : "not confirmed"));
   UINT8 Pm[12] = { 0 };
   Pm[1] = B->Dtim;
   *(UINT16 *)(Pm + 2) = Res->Aid;
@@ -1670,7 +1670,7 @@ WifiSetKey (CONST UINT8 *Peer, BOOLEAN Pairwise, UINT8 KeyId, UINT8 Alg, CONST U
   if (Pairwise) {
     mPairwiseKeySet = TRUE;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a key set (id %u, alg %u, %u bytes)\n", Pairwise ? "pairwise" : "group", KeyId, Alg,
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a key set (id %u, alg %u, %u bytes)\n", Pairwise ? "pairwise" : "group", KeyId, Alg,
           KeyLen));
 }
 
@@ -1693,7 +1693,7 @@ WifiDisconnect (CONST UINT8 *Bssid)
   UINT8 Ab[4] = { 0, 0, 0, 0 };
   WifiCmdNoWait (0x17, 1, Ab, sizeof (Ab));
   DrainEvents (20000, TRUE);
-  DEBUG ((EFI_D_WARN, "MwWifi:   disconnected\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   disconnected\n"));
 }
 
 typedef VOID (*MW_RX_CB) (VOID *Ctx, CONST UINT8 *Eth, UINTN Len);
@@ -1880,7 +1880,7 @@ RxHex (CONST CHAR8 *What, CONST UINT8 *P, UINTN N)
     S[2 * i + 1] = H[P[i] & 15];
   }
   S[2 * n] = 0;
-  DEBUG ((EFI_D_WARN, "MwWifi:   %a (%u) %a\n", What, (UINT32)N, S));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %a (%u) %a\n", What, (UINT32)N, S));
 }
 
 STATIC
@@ -1924,11 +1924,11 @@ RxPoll (CONST UINT8 *Bssid, MW_RX_CB DataCb, VOID *Ctx, BOOLEAN *Lost)
       UINTN  H = 20 + ((Vld & 8) ? 16 : 0) + ((Vld & 1) ? 16 : 0) + ((Vld & 2) ? 8 : 0) + ((Vld & 4) ? 24 : 0);
       UINTN  RxLen = MIN ((UINTN)N, (UINTN)(Dw0 & 0xFFFF));
       if ((Dw0 >> 29) == 7 && N >= 36 && mRx[24] == 0x0F && mRx[32] >= 0x10) {
-        DEBUG ((EFI_D_WARN, "MwWifi:   TX status pid %u: %a (%u)\n", mRx[32], mRx[33] == 0 ? "acked" : "FAILED", mRx[33]));
+        DEBUG ((EFI_D_WARN, "wifi-probe:   TX status pid %u: %a (%u)\n", mRx[32], mRx[33] == 0 ? "acked" : "FAILED", mRx[33]));
         mTxStatusPid = mRx[32];
         if (mRx[33] != 0 && mHtLink && !mHtOff) {
           mHtOff = TRUE;
-          DEBUG ((EFI_D_ERROR, "MwWifi:   handshake frame failed on an HT link: legacy rates from the next connect\n"));
+          DEBUG ((EFI_D_ERROR, "wifi-probe:   handshake frame failed on an HT link: legacy rates from the next connect\n"));
         }
       }
       if ((Dw0 >> 29) == 7 && Bssid != NULL && mTrEvents < 60) {
@@ -1940,7 +1940,7 @@ RxPoll (CONST UINT8 *Bssid, MW_RX_CB DataCb, VOID *Ctx, BOOLEAN *Lost)
         RxHex ("TX free", mRx, MIN ((UINTN)N, 72));
       }
       if ((Dw0 >> 29) == 7 && N >= 36 && mRx[24] == 0x02) {
-        DEBUG ((EFI_D_WARN, "MwWifi:   link: %d dBm, sending at %u Mbit/s\n", (INT32)(INT8)mRx[32], *(UINT16 *)(mRx + 34) / 2));
+        DEBUG ((EFI_D_WARN, "wifi-probe:   link: %d dBm, sending at %u Mbit/s\n", (INT32)(INT8)mRx[32], *(UINT16 *)(mRx + 34) / 2));
       }
       if ((Dw0 >> 29) == 7 && N >= 176 && mRx[24] == 0x21) {
         RxHex ("station a", mRx + 48, 64);
@@ -2008,7 +2008,7 @@ RxPoll (CONST UINT8 *Bssid, MW_RX_CB DataCb, VOID *Ctx, BOOLEAN *Lost)
       BOOLEAN FromAp = Bssid != NULL && H + 24 <= RxLen && CompareMem (mRx + H + 10, Bssid, 6) == 0;
       if (FromAp && mRxTrace != 0 && Fc0 != 0x80) {
         mRxTrace--;
-        DEBUG ((EFI_D_WARN, "MwWifi:   RX from AP not translated: fc %02x%02x len %u hdrinfo %02x\n", Fc0, Fc1,
+        DEBUG ((EFI_D_WARN, "wifi-probe:   RX from AP not translated: fc %02x%02x len %u hdrinfo %02x\n", Fc0, Fc1,
                 (UINT32)(RxLen - H), HdrInfo));
       }
       if (FromAp && (Fc0 & 0x0C) == 0x08 && (Fc1 & 0x03) == 0x02 && (Fc1 & 0x40) == 0) {
@@ -2032,7 +2032,7 @@ RxPoll (CONST UINT8 *Bssid, MW_RX_CB DataCb, VOID *Ctx, BOOLEAN *Lost)
       }
       if (Bssid != NULL && H + 26 <= RxLen && (mRx[H] == 0xC0 || mRx[H] == 0xA0) &&
                  CompareMem (mRx + H + 10, Bssid, 6) == 0 && CompareMem (mRx + H + 4, mOwnMac, 6) == 0) {
-        DEBUG ((EFI_D_WARN, "MwWifi:   %a from the AP, reason %u\n", mRx[H] == 0xC0 ? "deauth" : "disassoc",
+        DEBUG ((EFI_D_WARN, "wifi-probe:   %a from the AP, reason %u\n", mRx[H] == 0xC0 ? "deauth" : "disassoc",
                 *(UINT16 *)(mRx + H + 24)));
         *Lost = TRUE;
       }
@@ -2078,10 +2078,10 @@ ConnectTest (VOID)
   ZeroMem (&mTestBss, sizeof (mTestBss));
   WifiScan (PickAp, NULL);
   if (mTestBss.Channel == 0) {
-    DEBUG ((EFI_D_WARN, "MwWifi: 14 connect test: AP not found\n"));
+    DEBUG ((EFI_D_WARN, "wifi-probe: 14 connect test: AP not found\n"));
     return;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   test AP on channel %u, %d dBm\n", mTestBss.Channel, mTestRssi));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   test AP on channel %u, %d dBm\n", mTestBss.Channel, mTestRssi));
   if (!WifiConnect (&mTestBss, &Res)) {
     return;
   }
@@ -2099,19 +2099,19 @@ ConnectTest (VOID)
           UINT32 Vld = (*(UINT32 *)mRx >> 25) & 0xF;
           UINTN  H = 20 + ((Vld & 8) ? 16 : 0) + ((Vld & 1) ? 16 : 0) + ((Vld & 2) ? 8 : 0) + ((Vld & 4) ? 24 : 0);
           if (r == 0 && H + 14 <= (UINTN)N) {
-            DEBUG ((EFI_D_WARN, "MwWifi:     %4u ms RX0 %u B dw1 %08x vld %x: %a ethertype %02x%02x\n", (UINT32)(t * 10),
+            DEBUG ((EFI_D_WARN, "wifi-probe:     %4u ms RX0 %u B dw1 %08x vld %x: %a ethertype %02x%02x\n", (UINT32)(t * 10),
                     (UINT32)N, *(UINT32 *)(mRx + 4), Vld, (mRx[H] & 1) ? "mcast" : "ucast", mRx[H + 12], mRx[H + 13]));
           } else if (r == 1 && N > 24 && (*(UINT32 *)mRx >> 29) == 7) {
-            DEBUG ((EFI_D_WARN, "MwWifi:     %4u ms RX1 event %02x len %u\n", (UINT32)(t * 10), mRx[24], (UINT32)N));
+            DEBUG ((EFI_D_WARN, "wifi-probe:     %4u ms RX1 event %02x len %u\n", (UINT32)(t * 10), mRx[24], (UINT32)N));
           } else {
-            DEBUG ((EFI_D_WARN, "MwWifi:     %4u ms RX%u %u B dw0 %08x dw1 %08x fc@%u %02x\n", (UINT32)(t * 10), (UINT32)r,
+            DEBUG ((EFI_D_WARN, "wifi-probe:     %4u ms RX%u %u B dw0 %08x dw1 %08x fc@%u %02x\n", (UINT32)(t * 10), (UINT32)r,
                     (UINT32)N, *(UINT32 *)mRx, *(UINT32 *)(mRx + 4), (UINT32)H, H < (UINTN)N ? mRx[H] : 0));
           }
         }
         for (UINTN o = 16; o + 8 <= (UINTN)N && o < 200; o++) {
           if (mRx[o] == 0x88 && mRx[o + 1] == 0x8E && (mRx[o + 2] == 1 || mRx[o + 2] == 2) && mRx[o + 3] == 3) {
             Keys++;
-            DEBUG ((EFI_D_WARN, "MwWifi:   EAPOL-Key %u on RX%u at %u ms (frame %u bytes, key info %02x%02x)\n",
+            DEBUG ((EFI_D_WARN, "wifi-probe:   EAPOL-Key %u on RX%u at %u ms (frame %u bytes, key info %02x%02x)\n",
                     (UINT32)Keys, (UINT32)r, (UINT32)(t * 10), (UINT32)N, mRx[o + 7], mRx[o + 8]));
             break;
           }
@@ -2125,11 +2125,11 @@ ConnectTest (VOID)
       Eth[12] = 0x88; Eth[13] = 0x8E;
       Eth[14] = 1; Eth[15] = 1; Eth[16] = 0; Eth[17] = 0;
       Sent = TRUE;
-      DEBUG ((EFI_D_WARN, "MwWifi:   data TX test (EAPOL-Start): %a\n", TxData (Eth, sizeof (Eth), 7) ? "queued" : "failed"));
+      DEBUG ((EFI_D_WARN, "wifi-probe:   data TX test (EAPOL-Start): %a\n", TxData (Eth, sizeof (Eth), 7) ? "queued" : "failed"));
     }
     MicroSecondDelay (10000);
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   %u EAPOL-Key frames in 5 s\n", (UINT32)Keys));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   %u EAPOL-Key frames in 5 s\n", (UINT32)Keys));
   WifiDisconnect (mTestBss.Bssid);
 }
 
@@ -2140,14 +2140,14 @@ WifiOn (VOID)
   UINT8 *Fw = PHYS (RAMCODE_SRC);
   UINTN  Size = mPatchSize[3];
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 11 Wi-Fi: WFDMA, RAM code download, FW start\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 11 Wi-Fi: WFDMA, RAM code download, FW start\n"));
   if (Size < 0x1000 || Size > SIZE_1MB) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   no WIFI_RAM_CODE (size %x)\n", (UINT32)Size));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   no WIFI_RAM_CODE (size %x)\n", (UINT32)Size));
     return;
   }
   UINT8 *Com = Fw + Size - 36;
   UINTN  NReg = Com[2];
-  DEBUG ((EFI_D_WARN, "MwWifi:   RAM code %u regions, version %.10a, built %.14a\n", (UINT32)NReg, Com + 7, Com + 17));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   RAM code %u regions, version %.10a, built %.14a\n", (UINT32)NReg, Com + 7, Com + 17));
   if (NReg == 0 || NReg > 8 || !RingsAlloc ()) {
     return;
   }
@@ -2163,7 +2163,7 @@ WifiOn (VOID)
     UINT8 *E = Com - 40 * (NReg - i);
     UINT32 Addr = *(UINT32 *)(E + 16), Len = *(UINT32 *)(E + 20);
     UINT8  Feat = E[24];
-    DEBUG ((EFI_D_WARN, "MwWifi:   region %u: %08x len %x feature %02x\n", (UINT32)i, Addr, Len, Feat));
+    DEBUG ((EFI_D_WARN, "wifi-probe:   region %u: %08x len %x feature %02x\n", (UINT32)i, Addr, Len, Feat));
     if ((Feat & 0x80) != 0) {
       CopyMem (PHYS (CONN_EMI_BASE + (Addr & 0xFFFFFF)), Fw + Off, Len);
       WriteBackDataCacheRange (PHYS (CONN_EMI_BASE + (Addr & 0xFFFFFF)), Len);
@@ -2194,10 +2194,10 @@ WifiOn (VOID)
   Show ("SW_SYNC0 (ready)", 0x180C1140);
   Show ("CONN COM_REG0   ", CONN_COM_REG0);
   if ((R (0x180C1140) & 0x6) != 0x6) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   Wi-Fi firmware not ready\n"));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   Wi-Fi firmware not ready\n"));
     return;
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   Wi-Fi firmware ready\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   Wi-Fi firmware ready\n"));
   mWifiUp = TRUE;
   WifiCmd (0x8A, 0, NULL, 0, "NIC capability v2");
   if (WifiInitScript () && !mNoScanTest) {
@@ -2210,13 +2210,13 @@ STATIC
 VOID
 Milestone2 (VOID)
 {
-  DEBUG ((EFI_D_WARN, "MwWifi: 6 ROM patches into EMI\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 6 ROM patches into EMI\n"));
   if (!CopyPatches ()) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   patches missing, not starting the MCU\n"));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   patches missing, not starting the MCU\n"));
     return;
   }
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 7 EMI hw mode, entry addresses, RC OSC, A-die, bus timeout\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 7 EMI hw mode, entry addresses, RC OSC, A-die, bus timeout\n"));
   MmioOr32 (CONN_ON_EMI_SLP, BIT0);
   MmioWrite32 (CONN_BT_ENTRY, 0xF0170000);
   MmioWrite32 (CONN_WF_ENTRY, 0xF02A0000);
@@ -2239,7 +2239,7 @@ Milestone2 (VOID)
   MmioWrite32 (CONN_BUSHANGCR, 0x90000002);
   Wm (CONN_TO_INFRA, 0x4, 0x6);
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 8 CONNSYS CPU out of reset, wait for the idle loop\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 8 CONNSYS CPU out of reset, wait for the idle loop\n"));
   Wm (RGU_VCORE_SWRST, 0x88000000, 0xFF000020);
   MmioOr32 (CONN_HIF_CFG_RSV, BIT7);
   UINT32 V = 0;
@@ -2251,7 +2251,7 @@ Milestone2 (VOID)
     }
     MicroSecondDelay (5000);
   }
-  DEBUG ((EFI_D_WARN, "MwWifi:   COM_REG0 %08x after %u x 5 ms: %a\n", V, (UINT32)i, V == 0x1D1E ? "MCU idle, OK" : "FAIL"));
+  DEBUG ((EFI_D_WARN, "wifi-probe:   COM_REG0 %08x after %u x 5 ms: %a\n", V, (UINT32)i, V == 0x1D1E ? "MCU idle, OK" : "FAIL"));
   Show ("CONN DBG_CTL    ", CONN_DBG_CTL);
   for (i = 0; i < 5; i++) {
     Show ("HIF CPUPCR      ", CONN_CPUPCR);
@@ -2271,14 +2271,14 @@ Probe (UINTN Mode)
 
   DumpAp ("as UEFI found it");
   if (ConnReadable ()) {
-    DEBUG ((EFI_D_WARN, "MwWifi: CONNSYS already on: chip id %08x\n", R (CONN_CHIPID)));
+    DEBUG ((EFI_D_WARN, "wifi-probe: CONNSYS already on: chip id %08x\n", R (CONN_CHIPID)));
     ConnPowerOff (TRUE);
     MicroSecondDelay (10000);
     DumpAp ("after the first power off");
   }
 
   if (Mode == 2) {
-    DEBUG ((EFI_D_WARN, "MwWifi: 0 EMI remap (CONNSYS 0xF0000000 -> 0x7C000000), GPS, peri\n"));
+    DEBUG ((EFI_D_WARN, "wifi-probe: 0 EMI remap (CONNSYS 0xF0000000 -> 0x7C000000), GPS, peri\n"));
     Wm (EMI_MAPPING, (UINT32)(CONN_EMI_BASE >> 16), 0xFFFFF);
     Wm (EMI_GPS_MAPPING, 0x1C000000 >> 16, 0xFFFFF);
     Wm (EMI_PERI_MAPPING, 0x10003000 >> 16, 0xFFFFF);
@@ -2286,19 +2286,19 @@ Probe (UINTN Mode)
     AdieRails ();
   }
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 1 pinmux (GPIO184-192 aux 1, TOP_SPI drive)\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 1 pinmux (GPIO184-192 aux 1, TOP_SPI drive)\n"));
   Wm (GPIO_MODE23, 0x11111111, 0x77777777);
   Wm (GPIO_MODE24, 0x1, 0x7);
   Wm (IOCFG_RT_DRV0, 0x08000000, 0x38000000);
   MicroSecondDelay (150);
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 2 CONNSYS CPU reset asserted, SPM register access on\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 2 CONNSYS CPU reset asserted, SPM register access on\n"));
   Wm (RGU_VCORE_SWRST, 0x88000020, 0xFF000020);
   Wm (SPM_POWERON_CFG, 0x0B160001, 0xFFFF0001);
   Show ("RGU VCORE_SWRST ", RGU_VCORE_SWRST);
   Show ("SPM POWERON_CFG ", SPM_POWERON_CFG);
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 3 power domain\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 3 power domain\n"));
   MmioOr32 (SPM_CONN_PWR_CON, PWR_ON);
   Ok &= Poll ("pwr_ack        ", SPM_CONN_PWR_CON, 30, 1, 10, 500);
   MmioOr32 (SPM_CONN_PWR_CON, PWR_ON_S);
@@ -2312,7 +2312,7 @@ Probe (UINTN Mode)
   Show ("SPM CONN_PWR_CON", SPM_CONN_PWR_CON);
   Show ("RGU VLP_SWSYSRST", RGU_VLP_SWRST);
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 4 bus protection off\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 4 bus protection off\n"));
   Ok &= ProtOff ("AHB Rx prot off", MCU_PROT_EN, MCU_PROT_RDY, 0);
   Ok &= ProtOff ("AXI Rx prot off", PROT_EN0, PROT_RDY0, 8);
   Ok &= ProtOff ("AXI Tx prot off", MCU_PROT_EN, MCU_PROT_RDY, 1);
@@ -2320,24 +2320,24 @@ Probe (UINTN Mode)
 
   DumpAp ("after power on");
   if (!ConnReadable ()) {
-    DEBUG ((EFI_D_ERROR, "MwWifi: 5 CONNSYS not readable (steps ok=%u), skipping the chip id\n", Ok));
+    DEBUG ((EFI_D_ERROR, "wifi-probe: 5 CONNSYS not readable (steps ok=%u), skipping the chip id\n", Ok));
     ConnPowerOff (FALSE);
     DumpAp ("after power off");
     return;
   }
 
-  DEBUG ((EFI_D_WARN, "MwWifi: 5 chip id\n"));
+  DEBUG ((EFI_D_WARN, "wifi-probe: 5 chip id\n"));
   UINT32 Id = 0;
   for (UINTN i = 0; i < 11; i++) {
     Id = R (CONN_CHIPID);
     if (Id == 0x100C0000) {
-      DEBUG ((EFI_D_WARN, "MwWifi:   chip id %08x after %u tries: OK\n", Id, (UINT32)i));
+      DEBUG ((EFI_D_WARN, "wifi-probe:   chip id %08x after %u tries: OK\n", Id, (UINT32)i));
       break;
     }
     MicroSecondDelay (20000);
   }
   if (Id != 0x100C0000) {
-    DEBUG ((EFI_D_ERROR, "MwWifi:   chip id %08x, expected 100c0000: FAIL\n", Id));
+    DEBUG ((EFI_D_ERROR, "wifi-probe:   chip id %08x, expected 100c0000: FAIL\n", Id));
   }
   Show ("CONN config id  ", CONN_CONFIG);
   Show ("CONN HW_VER     ", CONN_HW_VER);
@@ -2353,7 +2353,7 @@ Probe (UINTN Mode)
     Milestone2 ();
   }
   if (mKeepOn && mWifiUp) {
-    DEBUG ((EFI_D_WARN, "MwWifi: CONNSYS stays on\n"));
+    DEBUG ((EFI_D_WARN, "wifi-probe: CONNSYS stays on\n"));
     return;
   }
 

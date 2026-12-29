@@ -1,0 +1,57 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+CatalogFile = usbinput.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+usbinput.sys = 1
+
+[Manufacturer]
+%Maker% = Models, NTARM64
+
+[Models.NTARM64]
+%Desc% = usbinput_Inst, ROOT\MWHD0001
+
+[usbinput_Inst.NT]
+CopyFiles = usbinput_Files
+
+[usbinput_Files]
+usbinput.sys
+
+[usbinput_Inst.NT.HW]
+AddReg = usbinput_HW_AddReg
+
+[usbinput_HW_AddReg]
+HKR,,"UpperFilters",0x00010000,"mshidkmdf"
+
+[usbinput_Inst.NT.Services]
+AddService = usbinput, 0x00000002, usbinput_Svc
+
+[usbinput_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\usbinput.sys
+
+[usbinput_Inst.NT.Wdf]
+KmdfService = usbinput, usbinput_wdfsect
+
+[usbinput_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "moto-windows"
+Maker = "MediaTek"
+Desc = "MediaTek USB Input Device"
+Disk = "moto-windows driver disk"

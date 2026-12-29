@@ -70,7 +70,7 @@ LogPins (CONST CHAR8 *When)
   STATIC CONST UINT8 Pins[] = { TP_RST_PIN, TP_INT_PIN, 73, 74, 75, 76 };
   for (UINTN i = 0; i < ARRAY_SIZE (Pins); i++) {
     UINT32 p = Pins[i];
-    DEBUG ((EFI_D_WARN, "MwTouch: %a GPIO%u mode=%u dir=%u dout=%u din=%u\n", When, p,
+    DEBUG ((EFI_D_WARN, "touch: %a GPIO%u mode=%u dir=%u dout=%u din=%u\n", When, p,
             (MmioRead32 (GPIO_BASE + GPIO_MODE (p)) >> ((p % 8) * 4)) & 0xF,
             (MmioRead32 (GPIO_BASE + GPIO_DIR (p)) >> (p % 32)) & 1,
             (MmioRead32 (GPIO_BASE + GPIO_DOUT (p)) >> (p % 32)) & 1,
@@ -84,7 +84,7 @@ Spi3PowerUp (VOID)
 {
   UINT32 Cfg3 = MmioRead32 (TOPCKGEN + CLK_CFG_3);
   UINT32 Cg   = MmioRead32 (PERICFG_AO + PERAO0_STA);
-  DEBUG ((EFI_D_WARN, "MwTouch: before: CLK_CFG_3=%08x (spi src %u pdn %u) PERAO0_CG=%08x (spi3 gated %u)\n",
+  DEBUG ((EFI_D_WARN, "touch: before: CLK_CFG_3=%08x (spi src %u pdn %u) PERAO0_CG=%08x (spi3 gated %u)\n",
           Cfg3, (Cfg3 >> SPI_SEL_SHIFT) & 7, (Cfg3 >> 31) & 1, Cg, (Cg >> 14) & 1));
   LogPins ("before");
 
@@ -104,21 +104,21 @@ Spi3PowerUp (VOID)
   MmioWrite32 (GPIO_BASE + GPIO_MODE (TP_INT_PIN) + CLR_OFS, 0xFu << ((TP_INT_PIN % 8) * 4));
   MmioWrite32 (GPIO_BASE + GPIO_DIR (TP_INT_PIN) + CLR_OFS, 1u << (TP_INT_PIN % 32));
 
-  DEBUG ((EFI_D_WARN, "MwTouch: GPIO22 pad before: IES60=%u A0=%u 80=%u F0=%u\n",
+  DEBUG ((EFI_D_WARN, "touch: GPIO22 pad before: IES60=%u A0=%u 80=%u F0=%u\n",
           (MmioRead32 (IOCFG_BM + 0x60) >> 31) & 1, (MmioRead32 (IOCFG_BM + 0xA0) >> 31) & 1,
           (MmioRead32 (IOCFG_BM + 0x80) >> 31) & 1, (MmioRead32 (IOCFG_BM + 0xF0) >> 29) & 1));
   MmioWrite32 (IOCFG_BM + 0x60 + SET_OFS, BIT31);
   MmioWrite32 (IOCFG_BM + 0xA0 + SET_OFS, BIT31);
   MmioWrite32 (IOCFG_BM + 0x80 + CLR_OFS, BIT31);
   MmioWrite32 (IOCFG_BM + 0xF0 + SET_OFS, BIT29);
-  DEBUG ((EFI_D_WARN, "MwTouch: GPIO22 pad after:  IES60=%u A0=%u 80=%u F0=%u  DIN=%u\n",
+  DEBUG ((EFI_D_WARN, "touch: GPIO22 pad after:  IES60=%u A0=%u 80=%u F0=%u  DIN=%u\n",
           (MmioRead32 (IOCFG_BM + 0x60) >> 31) & 1, (MmioRead32 (IOCFG_BM + 0xA0) >> 31) & 1,
           (MmioRead32 (IOCFG_BM + 0x80) >> 31) & 1, (MmioRead32 (IOCFG_BM + 0xF0) >> 29) & 1,
           (MmioRead32 (GPIO_BASE + GPIO_DIN (TP_INT_PIN)) >> (TP_INT_PIN % 32)) & 1));
 
   Cfg3 = MmioRead32 (TOPCKGEN + CLK_CFG_3);
   Cg   = MmioRead32 (PERICFG_AO + PERAO0_STA);
-  DEBUG ((EFI_D_WARN, "MwTouch: after:  CLK_CFG_3=%08x (spi src %u pdn %u) PERAO0_CG=%08x (spi3 gated %u)\n",
+  DEBUG ((EFI_D_WARN, "touch: after:  CLK_CFG_3=%08x (spi src %u pdn %u) PERAO0_CG=%08x (spi3 gated %u)\n",
           Cfg3, (Cfg3 >> SPI_SEL_SHIFT) & 7, (Cfg3 >> 31) & 1, Cg, (Cg >> 14) & 1));
   LogPins ("after ");
 }
@@ -135,7 +135,7 @@ Spi3Init (VOID)
   MmioWrite32 (SPI3 + SPI_CMD, CMD_TXMSBF | CMD_RXMSBF);
   MmioWrite32 (SPI3 + SPI_PAD_SEL, mPad);
   MmioWrite32 (SPI3 + SPI_CFG3, 0);
-  DEBUG ((EFI_D_WARN, "MwTouch: SPI3 CFG0=%08x CFG1=%08x CFG2=%08x CMD=%08x PAD=%08x\n",
+  DEBUG ((EFI_D_WARN, "touch: SPI3 CFG0=%08x CFG1=%08x CFG2=%08x CMD=%08x PAD=%08x\n",
           MmioRead32 (SPI3 + SPI_CFG0), MmioRead32 (SPI3 + SPI_CFG1), MmioRead32 (SPI3 + SPI_CFG2),
           MmioRead32 (SPI3 + SPI_CMD), MmioRead32 (SPI3 + SPI_PAD_SEL)));
 }
@@ -174,7 +174,7 @@ Spi3XferPio (CONST UINT8 *Tx, UINT8 *Rx, UINTN Len)
     }
     gBS->Stall (1);
   }
-  DEBUG ((EFI_D_ERROR, "MwTouch: PIO timeout STATUS1=%08x\n", MmioRead32 (SPI3 + SPI_STATUS1)));
+  DEBUG ((EFI_D_ERROR, "touch: PIO timeout STATUS1=%08x\n", MmioRead32 (SPI3 + SPI_STATUS1)));
   MmioWrite32 (SPI3 + SPI_CMD, CMD_RST);
   MmioWrite32 (SPI3 + SPI_CMD, CMD_TXMSBF | CMD_RXMSBF);
   return EFI_TIMEOUT;
@@ -223,7 +223,7 @@ Spi3Xfer (CONST UINT8 *Tx, UINT8 *Rx, UINTN Len)
     gBS->Stall (1);
   }
 
-  DEBUG ((EFI_D_ERROR, "MwTouch: SPI3 transfer timeout (STATUS1=%08x CMD=%08x)\n",
+  DEBUG ((EFI_D_ERROR, "touch: SPI3 transfer timeout (STATUS1=%08x CMD=%08x)\n",
           MmioRead32 (SPI3 + SPI_STATUS1), MmioRead32 (SPI3 + SPI_CMD)));
   MmioWrite32 (SPI3 + SPI_CMD, CMD_RST);
   MmioWrite32 (SPI3 + SPI_CMD, CMD_TXMSBF | CMD_RXMSBF);
@@ -288,7 +288,7 @@ TryChipId (CONST CHAR8 *Label)
   if (!EFI_ERROR (Status)) {
     Status = IceReadReg (ILI_PID_ADDR, &Pid);
   }
-  DEBUG ((EFI_D_WARN, "MwTouch: [%a] pad=%u %a: chip ID %08x (%r)%a\n", Label, mPad, mUsePio ? "PIO" : "DMA",
+  DEBUG ((EFI_D_WARN, "touch: [%a] pad=%u %a: chip ID %08x (%r)%a\n", Label, mPad, mUsePio ? "PIO" : "DMA",
           Pid, Status, ((Pid >> 16) == 0x7807) ? "  <== ILI7807 FOUND" : ""));
   IceWrite (IceExit, sizeof (IceExit));
   gBS->Stall (1000);
@@ -320,7 +320,7 @@ IramProgram (UINT32 MemStart, CONST UINT8 *Data, UINT32 Len)
     SetMem (&Buf[5 + Chunk], Pad, 0xFF);
     EFI_STATUS Status = Spi3Xfer (Buf, NULL, 5 + Chunk + Pad);
     if (EFI_ERROR (Status)) {
-      DEBUG ((EFI_D_ERROR, "MwTouch: IRAM write @%x failed: %r\n", Addr, Status));
+      DEBUG ((EFI_D_ERROR, "touch: IRAM write @%x failed: %r\n", Addr, Status));
       return Status;
     }
   }
@@ -372,7 +372,7 @@ UploadFirmware (CONST UINT8 *Blob)
   BOOLEAN         Ok = TRUE;
 
   if (CompareMem (H->Magic, "MWTPFW01", 8) != 0 || H->Count == 0 || H->Count > 8) {
-    DEBUG ((EFI_D_ERROR, "MwTouch: no firmware blob (MWTPFW01) in RAM\n"));
+    DEBUG ((EFI_D_ERROR, "touch: no firmware blob (MWTPFW01) in RAM\n"));
     return FALSE;
   }
 
@@ -391,7 +391,7 @@ UploadFirmware (CONST UINT8 *Blob)
       break;
     }
     UINT32 Crc = HwDmaCrc (B[i].MemStart, B[i].Len - 4);
-    DEBUG ((EFI_D_WARN, "MwTouch: block %u -> IRAM %06x len %x: crc file %08x chip %08x %a\n", i, B[i].MemStart,
+    DEBUG ((EFI_D_WARN, "touch: block %u -> IRAM %06x len %x: crc file %08x chip %08x %a\n", i, B[i].MemStart,
             B[i].Len, B[i].Crc, Crc, (Crc == B[i].Crc) ? "OK" : "MISMATCH"));
     if (Crc != B[i].Crc) {
       Ok = FALSE;
@@ -514,16 +514,16 @@ TouchTalk (VOID)
 {
   UINT8 Buf[96], Ack = 0;
 
-  DEBUG ((EFI_D_WARN, "MwTouch: INT pulses in 200 ms after start: %u\n", (UINT32)CountIntPulses (200000)));
+  DEBUG ((EFI_D_WARN, "touch: INT pulses in 200 ms after start: %u\n", (UINT32)CountIntPulses (200000)));
 
   SCK_HALF_TICKS = 10;
   Spi3Init ();
   STATIC CONST UINT8 Plug[] = { 0x01, 0x11, 0x00 };
   CmdWrite (Plug, sizeof (Plug));
-  DEBUG ((EFI_D_WARN, "MwTouch: sent plug cmd, INT pulses in 200 ms: %u\n", (UINT32)CountIntPulses (200000)));
+  DEBUG ((EFI_D_WARN, "touch: sent plug cmd, INT pulses in 200 ms: %u\n", (UINT32)CountIntPulses (200000)));
 
   FillScreen (0xFF00A000);
-  DEBUG ((EFI_D_WARN, "MwTouch: touch window 20 s (screen is green) - touch the screen\n"));
+  DEBUG ((EFI_D_WARN, "touch: touch window 20 s (screen is green) - touch the screen\n"));
   UINTN  Reports = 0;
   UINT64 WinEnd  = NowUs () + 20000000;
   for (;;) {
@@ -535,7 +535,7 @@ TouchTalk (VOID)
     CmdRead (Buf, 72, &Ack);
     Reports++;
     if (Reports <= 40) {
-      DEBUG ((EFI_D_WARN, "MwTouch: rpt %u ack %02x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+      DEBUG ((EFI_D_WARN, "touch: rpt %u ack %02x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
               (UINT32)Reports, Ack, Buf[0], Buf[1], Buf[2], Buf[3], Buf[4], Buf[5], Buf[6], Buf[7],
               Buf[8], Buf[9], Buf[10], Buf[11], Buf[12], Buf[13], Buf[14], Buf[15]));
     }
@@ -543,7 +543,7 @@ TouchTalk (VOID)
     }
   }
   FillScreen (0xFF000000);
-  DEBUG ((EFI_D_WARN, "MwTouch: touch window done, %u reports\n", (UINT32)Reports));
+  DEBUG ((EFI_D_WARN, "touch: touch window done, %u reports\n", (UINT32)Reports));
 }
 
 STATIC
@@ -551,10 +551,10 @@ VOID
 TouchMilestone2 (CONST UINT8 *Blob)
 {
   if (!UploadFirmware (Blob)) {
-    DEBUG ((EFI_D_ERROR, "MwTouch: firmware upload FAILED\n"));
+    DEBUG ((EFI_D_ERROR, "touch: firmware upload FAILED\n"));
     return;
   }
-  DEBUG ((EFI_D_WARN, "MwTouch: firmware uploaded, INT=%u\n", IntLow () ? 0 : 1));
+  DEBUG ((EFI_D_WARN, "touch: firmware uploaded, INT=%u\n", IntLow () ? 0 : 1));
   TouchTalk ();
 }
 
@@ -597,7 +597,7 @@ MwTouchEntry (
   if (Mode == 3) {
     mPad = 0; mUsePio = FALSE;
     Spi3Init ();
-    DEBUG ((EFI_D_WARN, "MwTouch: mode 3 (talk to the firmware Android left running), INT=%u\n", IntLow () ? 0 : 1));
+    DEBUG ((EFI_D_WARN, "touch: mode 3 (talk to the firmware Android left running), INT=%u\n", IntLow () ? 0 : 1));
     TouchTalk ();
     return EFI_SUCCESS;
   }
@@ -608,24 +608,24 @@ MwTouchEntry (
     for (UINTN Try = 0; Try < 3 && !Ok; Try++) {
       Ok = UploadFirmware ((CONST UINT8 *)(UINTN)FwAddr);
       if (!Ok) {
-        DEBUG ((EFI_D_ERROR, "MwTouch: firmware upload try %u failed\n", (UINT32)(Try + 1)));
+        DEBUG ((EFI_D_ERROR, "touch: firmware upload try %u failed\n", (UINT32)(Try + 1)));
       }
     }
     if (!Ok) {
-      DEBUG ((EFI_D_ERROR, "MwTouch: firmware upload FAILED\n"));
+      DEBUG ((EFI_D_ERROR, "touch: firmware upload FAILED\n"));
       return EFI_SUCCESS;
     }
     SCK_HALF_TICKS = 10;
     Spi3Init ();
     STATIC CONST UINT8 Plug4[] = { 0x01, 0x11, 0x00 };
     CmdWrite (Plug4, sizeof (Plug4));
-    DEBUG ((EFI_D_WARN, "MwTouch: firmware running for Windows, INT pulses in 200 ms: %u\n", (UINT32)CountIntPulses (200000)));
+    DEBUG ((EFI_D_WARN, "touch: firmware running for Windows, INT pulses in 200 ms: %u\n", (UINT32)CountIntPulses (200000)));
     return EFI_SUCCESS;
   }
 
   if (Mode == 2) {
     mPad = 0; mUsePio = FALSE;
-    DEBUG ((EFI_D_WARN, "MwTouch: milestone 2, firmware blob at %lx\n", FwAddr));
+    DEBUG ((EFI_D_WARN, "touch: milestone 2, firmware blob at %lx\n", FwAddr));
     if (FwAddr >= 0x200000000ULL && FwAddr < 0x23D000000ULL) {
       TouchMilestone2 ((CONST UINT8 *)(UINTN)FwAddr);
     }
@@ -635,7 +635,7 @@ MwTouchEntry (
   STATIC CONST UINT32 Pads[] = { 1, 0 };
   for (UINTN r = 0; r < 2; r++) {
     if (r == 1) {
-      DEBUG ((EFI_D_WARN, "MwTouch: --- after TP reset pulse ---\n"));
+      DEBUG ((EFI_D_WARN, "touch: --- after TP reset pulse ---\n"));
       TpReset ();
     }
     for (UINTN p = 0; p < ARRAY_SIZE (Pads); p++) {
@@ -646,6 +646,6 @@ MwTouchEntry (
   }
   mPad = 0; mUsePio = FALSE;
 
-  DEBUG ((EFI_D_WARN, "MwTouch: INT pin (GPIO22) = %u\n", (MmioRead32 (GPIO_BASE + GPIO_DIN (TP_INT_PIN)) >> (TP_INT_PIN % 32)) & 1));
+  DEBUG ((EFI_D_WARN, "touch: INT pin (GPIO22) = %u\n", (MmioRead32 (GPIO_BASE + GPIO_DIN (TP_INT_PIN)) >> (TP_INT_PIN % 32)) & 1));
   return EFI_SUCCESS;
 }

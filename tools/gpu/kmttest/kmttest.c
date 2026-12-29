@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "..\..\..\drivers\MwGpuKmd\MwUapi.h"
+#include "..\..\..\drivers\gpu\MwUapi.h"
 
 typedef NTSTATUS (APIENTRY *PFN_KMT)(void *);
 static HMODULE g_W32u, g_Gdi;
@@ -48,7 +48,7 @@ static D3DKMT_HANDLE FindAdapter(void)
         D3DKMT_QUERYADAPTERINFO qu = { info[i].hAdapter, KMTQAITYPE_UMDRIVERNAME, &umd, sizeof(umd) };
         KMT(QueryAdapterInfo, &qu);
         printf("  UMD \"%ls\"\n", umd.UmdFileName);
-        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"MwGpu")) return info[i].hAdapter;
+        if (wcsstr(reg.AdapterString, L"PowerVR") || wcsstr(umd.UmdFileName, L"gpu-probe")) return info[i].hAdapter;
     }
     return 0;
 }

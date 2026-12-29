@@ -23,7 +23,7 @@ static void fwlog (const char *f, ...);
 #define GPU_MEMSET       memset
 #define GPU_BARRIER()    ((void)0)
 #include "../../../uefi/Platforms/Motorola/cancunnPkg/Drivers/MwGpuDxe/GpuCore.c"
-#include "../../../drivers/MwGpu/GpuFw.c"
+#include "../../../drivers/gpu-probe/GpuFw.c"
 #include <stdarg.h>
 
 static void fwlog (const char *f, ...)
