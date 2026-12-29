@@ -53,7 +53,7 @@ AddReg         = MwGpuKmd_Svc_AddReg
 
 [MwGpuKmd_Svc_AddReg]
 HKR,, MwDisplay, 0x00010001, 1
-HKR,, MwWddm24, 0x00010001, 1
+HKR,, MwWddm24, 0x00010001, 0
 
 [Strings]
 Mfg  = "moto-windows"
