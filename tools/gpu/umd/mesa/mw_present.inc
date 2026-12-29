@@ -1274,6 +1274,7 @@ mw_flip_told(Device *dev, UINT64 v)
    struct mw_esc e;
    if (!dev->mw_flipcpu || misses > 200)
       return false;
+   (void)*dev->mw_flipcpu;
    if (mw_escape(14, (ULONG_PTR)dev->mw_flipcpu, &e, v)) {
       misses = 0;
       MW_LOG_FIRST(1, "flips are shown when their fence says so");

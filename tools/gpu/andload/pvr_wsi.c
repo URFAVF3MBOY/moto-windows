@@ -780,8 +780,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL l_CreateImage(VkDevice d, const VkImageCre
        ci->samples, ci->tiling, ci->usage, ci->flags, r);
     return r;
 }
+#include "dwm_shaders.h"
 static VKAPI_ATTR VkResult VKAPI_CALL l_ShMod(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m)
 {
+    static int on = -1; VkShaderModuleCreateInfo own = *ci;
+    if (on < 0) { const char *e = getenv("MW_DWMPS"); on = !(e && *e == '0'); }
+    if (on && ci->codeSize > 8000 && ci->codeSize < 12000) {
+        uint32_t h = 2166136261u; for (size_t i = 0; i < ci->codeSize / 4; i++) h = (h ^ ci->pCode[i]) * 16777619u;
+        for (size_t i = 0; i < sizeof(dwm_ps) / sizeof(*dwm_ps); i++) if (dwm_ps[i].hash == h) { own.pCode = dwm_ps[i].code; own.codeSize = dwm_ps[i].size; ci = &own; break; }
+    }
     VkResult r = t_ShMod(d, ci, a, m);
     if (r == VK_SUCCESS) {
         AcquireSRWLockExclusive(&g_modLock);
@@ -920,8 +927,40 @@ static void pl(const char *fmt, ...)
     g_pln = 0;
     ReleaseSRWLockExclusive(&g_pllock);
 }
-static void pl_draw(void)
+static int g_pldraws; static VkPipeline g_plpipe; static PFN_vkCmdBindPipeline p_BindP; static struct { VkShaderModule m; uint32_t h; } g_plmod[2048];
+static VKAPI_ATTR void VKAPI_CALL pl_BindP(VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { if (b == VK_PIPELINE_BIND_POINT_GRAPHICS) g_plpipe = p; p_BindP(c, b, p); }
+static uint32_t pl_spv(const uint32_t *w, size_t n)
 {
+    uint32_t h = 2166136261u; char f[MAX_PATH]; for (size_t i = 0; i < n / 4; i++) h = (h ^ w[i]) * 16777619u;
+    snprintf(f, sizeof(f), "C:\\mwgpu\\spv\\%08x.spv", h);
+    FILE *o = GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES ? fopen(f, "wb") : NULL; if (o) { fwrite(w, 1, n, o); fclose(o); }
+    return h;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL pl_ShMod(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m)
+{
+    static LONG k; VkShaderModuleCreateInfo n = *ci; uint32_t *w = NULL;
+    if (g_pldraws) {
+        char f[MAX_PATH]; snprintf(f, sizeof(f), "C:\\mwgpu\\spvr\\%08x.spv", pl_spv(ci->pCode, ci->codeSize)); FILE *o = fopen(f, "rb");
+        if (o) { w = malloc(1 << 18); n.codeSize = w ? fread(w, 1, 1 << 18, o) : 0; fclose(o); if (n.codeSize > 20) { n.pCode = w; pl("SWAPPED %s", f + 14); } else n = *ci; }
+    }
+    VkResult r = l_ShMod(d, &n, a, m); free(w);
+    if (r == VK_SUCCESS && g_pldraws) { unsigned i = (unsigned)InterlockedIncrement(&k) % 2048; g_plmod[i].m = *m; g_plmod[i].h = pl_spv(ci->pCode, ci->codeSize); }
+    return r;
+}
+static void pl_pipe(const VkGraphicsPipelineCreateInfo *ci, VkPipeline p)
+{
+    const VkPipelineColorBlendAttachmentState *b = ci->pColorBlendState && ci->pColorBlendState->attachmentCount ? ci->pColorBlendState->pAttachments : NULL;
+    for (uint32_t i = 0; i < ci->stageCount; i++) {
+        uint32_t h = 0; const VkShaderModuleCreateInfo *in = ci->pStages[i].pNext;
+        if (ci->pStages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+        for (int j = 0; j < 2048; j++) if (g_plmod[j].m == ci->pStages[i].module && g_plmod[j].m) h = g_plmod[j].h;
+        if (!h && in && in->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) h = pl_spv(in->pCode, in->codeSize);
+        pl("PIPE %llx fs %08x blend %u %d %d", H(p) & 0xffffff, h, b ? b->blendEnable : 9, b ? b->srcColorBlendFactor : 0, b ? b->dstColorBlendFactor : 0);
+    }
+}
+static void pl_draw(uint32_t n)
+{
+    if (g_pldraws) pl("DRAW %u pipe %llx v %u sc %d,%d %ux%u", g_plc.draws, H(g_plpipe) & 0xffffff, n, g_plsc.offset.x, g_plsc.offset.y, g_plsc.extent.width, g_plsc.extent.height);
     int x = g_plsc.offset.x, y = g_plsc.offset.y, X = x + (int)g_plsc.extent.width, Y = y + (int)g_plsc.extent.height;
     if (!g_plc.draws++) { g_plc.x0 = x; g_plc.y0 = y; g_plc.x1 = X; g_plc.y1 = Y; return; }
     g_plc.x0 = min(x, g_plc.x0); g_plc.y0 = min(y, g_plc.y0); g_plc.x1 = max(X, g_plc.x1); g_plc.y1 = max(Y, g_plc.y1);
@@ -953,8 +992,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL pl_Fb(VkDevice d, const VkFramebufferCreat
 static VKAPI_ATTR void VKAPI_CALL pl_FbDel(VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks *a) { pl("FBDEL %llx", H(fb) & 0xffffff); p_FbDel(d, fb, a); }
 static VKAPI_ATTR void VKAPI_CALL pl_Sc(VkCommandBuffer c, uint32_t first, uint32_t n, const VkRect2D *r) { if (n) g_plsc = r[0]; p_Sc(c, first, n, r); }
 static VKAPI_ATTR void VKAPI_CALL pl_ScN(VkCommandBuffer c, uint32_t n, const VkRect2D *r) { if (n) g_plsc = r[0]; p_ScN(c, n, r); }
-static VKAPI_ATTR void VKAPI_CALL pl_Draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { pl_draw(); p_Draw(c, a, b, d, e); }
-static VKAPI_ATTR void VKAPI_CALL pl_DrawI(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t f) { pl_draw(); p_DrawI(c, a, b, d, e, f); }
+static VKAPI_ATTR void VKAPI_CALL pl_Draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { pl_draw(a); p_Draw(c, a, b, d, e); }
+static VKAPI_ATTR void VKAPI_CALL pl_DrawI(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t f) { pl_draw(a); p_DrawI(c, a, b, d, e, f); }
 static VKAPI_ATTR void VKAPI_CALL pl_Bar(VkCommandBuffer c, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m,
                                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i)
 { pl("barrier cb %llx stages %x>%x mem %u buf %u img %u: %llx %x>%x layout %d>%d", H(c) & 0xffffff, s, d, nm, nb, ni, ni ? H(i->image) & 0xffffff : 0, ni ? i->srcAccessMask : 0, ni ? i->dstAccessMask : 0,
@@ -996,13 +1035,14 @@ static PFN_vkCreateComputePipelines p_CPipe;
 #define PL_TIMED(what, call) LARGE_INTEGER t0, t1, f; QueryPerformanceCounter(&t0); VkResult r = call; QueryPerformanceCounter(&t1); \
     QueryPerformanceFrequency(&f); pl(what " %.2f ms", (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart); return r
 static VKAPI_ATTR VkResult VKAPI_CALL pl_GPipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p)
-{ PL_TIMED("PIPELINE", l_GfxPipes(d, pc, n, ci, a, p)); }
+{ if (g_pldraws) { VkResult r = l_GfxPipes(d, pc, n, ci, a, p); for (uint32_t i = 0; i < n && r == VK_SUCCESS; i++) pl_pipe(&ci[i], p[i]); return r; } PL_TIMED("PIPELINE", l_GfxPipes(d, pc, n, ci, a, p)); }
 static VKAPI_ATTR VkResult VKAPI_CALL pl_CPipe(VkDevice d, VkPipelineCache pc, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p)
 { PL_TIMED("CPIPELINE", p_CPipe(d, pc, n, ci, a, p)); }
 static PFN_vkVoidFunction tlog_fn(VkDevice dev, const char *n)
 {
     if (g_plon < 0) g_plon = GetFileAttributesA("C:\\mwgpu\\passlog.on") != INVALID_FILE_ATTRIBUTES;
     if (g_plon) {
+        if (!srvemu_trace) { FILE *o = fopen("C:\\mwgpu\\passlog.on", "r"); char b[32] = ""; if (o) { fgets(b, sizeof(b), o); fclose(o); } g_pldraws = strncmp(b, "draws", 5) == 0; if (g_pldraws) CreateDirectoryA("C:\\mwgpu\\spv", NULL); }
         if (!srvemu_trace) { srvemu_trace = pl; HANDLE t = CreateThread(NULL, 0, srvemu_ticks, NULL, 0, NULL); if (t) CloseHandle(t); }
 #define TP(name, var, fn) if (!strcmp(n, name)) { if (!var) var = (void *)g_vgdpa(dev, name); return var ? (PFN_vkVoidFunction)fn : NULL; }
         TP("vkCmdBeginRenderPass", *(void **)&p_Begin, pl_Begin)
@@ -1024,6 +1064,8 @@ static PFN_vkVoidFunction tlog_fn(VkDevice dev, const char *n)
         TP("vkCreateImage", *(void **)&t_CreateImage, pl_Img)
         TP("vkQueueSubmit", *(void **)&p_Sub, pl_Sub)
         TP("vkCreateGraphicsPipelines", *(void **)&t_GfxPipes, pl_GPipe)
+        TP("vkCreateShaderModule", *(void **)&t_ShMod, pl_ShMod)
+        TP("vkCmdBindPipeline", *(void **)&p_BindP, pl_BindP)
         TP("vkCreateComputePipelines", *(void **)&p_CPipe, pl_CPipe)
     }
     if (getenv("PVR_VK_PROCS")) {
