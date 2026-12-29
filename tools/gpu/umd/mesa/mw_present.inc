@@ -648,7 +648,7 @@ mw_edge_copy(Device *dev, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT, UINT, UINT
       DWORD v = 0, n = sizeof(v);
       if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "MwEdges", RRF_RT_REG_DWORD, NULL, &v, &n))
          v = 0;
-      on = !mw_is_dwm() || v == 1 ? 0 : v == 2 ? 2 : 1;
+      on = mw_is_dwm() && v != 1;
    }
    Resource *dst = CastResource(hDst), *src = CastResource(hSrc);
    if (!on || !dst || dst->buffer || !dst->resource)
@@ -656,12 +656,8 @@ mw_edge_copy(Device *dev, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT, UINT, UINT
    struct pipe_resource *d = dst->resource;
    const bool line = box && src && !src->buffer && src->resource && !dstSub && !srcSub && box->right > box->left && box->bottom > box->top &&
                      (box->right - box->left == 1 || box->bottom - box->top == 1) && (src->resource->bind & PIPE_BIND_RENDER_TARGET) &&
-                     (on == 2 || !(d->bind & PIPE_BIND_RENDER_TARGET)) && (d->bind & PIPE_BIND_SAMPLER_VIEW) && !d->last_level && d->array_size <= 1 &&
+                     (d->width0 == 7 || d->height0 == 7) && d->width0 != d->height0 && (d->bind & PIPE_BIND_SAMPLER_VIEW) && !d->last_level && d->array_size <= 1 &&
                      src->resource->width0 * src->resource->height0 >= 65536;
-   if (!line && box && (box->right - box->left == 1 || box->bottom - box->top == 1) && src && src->resource)
-      MW_LOG_FIRST(16, "line copy kept: %ldx%ld sub %u %u, from %ux%u bind %x, to %ux%u bind %x levels %u layers %u", (long)(box->right - box->left),
-                   (long)(box->bottom - box->top), srcSub, dstSub, src->resource->width0, src->resource->height0, src->resource->bind,
-                   d->width0, d->height0, d->bind, d->last_level, d->array_size);
    if (!line || !dev->pipe->clear_texture) {
       dst->mw_empty = false;
       return false;
