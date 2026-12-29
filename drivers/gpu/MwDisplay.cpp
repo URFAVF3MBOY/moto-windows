@@ -306,6 +306,24 @@ static LONG64 MwUs()
     LARGE_INTEGER f, t = KeQueryPerformanceCounter(&f);
     return (t.QuadPart / f.QuadPart) * 1000000 + (t.QuadPart % f.QuadPart) * 1000000 / f.QuadPart;
 }
+static struct MwEv { LONG64 t; ULONG what; LONG a; LONG64 b, c; } s_ev[64];
+static volatile LONG s_evN, s_evDump;
+static void Ev(ULONG what, LONG a, LONG64 b, LONG64 c)
+{
+    MwEv *e = &s_ev[(InterlockedIncrement(&s_evN) - 1) & 63];
+    e->t = MwUs(); e->what = what; e->a = a; e->b = b; e->c = c;
+}
+static void EvDump()
+{
+    static LONG times;
+    if (!s_evDump || times >= 6) return;
+    times++; s_evDump = 0;
+    const LONG n = s_evN; const LONG64 now = MwUs();
+    for (LONG i = n > 64 ? n - 64 : 0; i < n; i++) {
+        MwEv *e = &s_ev[i & 63];
+        MwLog("gpu: display event %7d us %c buffer %d: %lld, %lld\n", (LONG)(e->t - now), e->what, e->a, e->b, e->c);
+    }
+}
 static volatile ULONG *MwMapRegs(ULONG64 pa)
 {
     PHYSICAL_ADDRESS p; p.QuadPart = (LONGLONG)pa;
@@ -495,11 +513,13 @@ void MwDisplay::ScanThread(PVOID)
             KIRQL q;
             KeRaiseIrql(DISPATCH_LEVEL, &q);
             now = MwUs();
+            if (!drawn) { static LONG64 last; if (last != s_nextValue) { last = s_nextValue; Ev('h', s_next, s_nextFlip, s_nextValue); } }
             bool ok = drawn && MwScanLine() >= height && now < vb + gap - 150;
             if (ok) MwScanSetAddress(s_fbPa[s_next]);
             KeLowerIrql(q);
             if (ok) {
                 s_front = s_next; s_fb = s_fbs[s_front];
+                Ev('s', s_next, s_nextFlip, s_reportSwap);
                 if (InterlockedExchange(&s_reportSwap, 0)) {
                     InterlockedExchange64(&s_shown, s_nextFlip);
                     InterlockedExchange(&s_unreported, 1);
@@ -510,6 +530,7 @@ void MwDisplay::ScanThread(PVOID)
             } else if (drawn) late++;
             else { held++; if (MwUs() >= tick) s_early = 1; }
             if (s_ready && s_early && InterlockedExchange(&s_reportSwap, 0)) {
+                Ev('e', s_next, s_nextFlip, s_nextValue);
                 InterlockedExchange64(&s_shown, s_nextFlip);
                 InterlockedExchange(&s_unreported, 1);
             }
@@ -517,6 +538,7 @@ void MwDisplay::ScanThread(PVOID)
                 MwLog("gpu: display: %u swaps between frames, %u put off by a frame, %u still drawn; OVL address %08x, INTSTA %08x\n", swaps, late, held,
                       READ_REGISTER_ULONG(s_ovl + 0xF40 / 4), READ_REGISTER_ULONG(s_ovl + 0x08 / 4));
         }
+        EvDump();
         if (MwUs() >= tick) { lastTick = tick; KeInsertQueueDpc(&s_scanDpc, NULL, NULL); }
     }
     InterlockedExchange(&s_scanOn, 0);
@@ -579,6 +601,7 @@ bool MwDisplay::ShowDirect(CosKmdAllocation *alloc, LONG64 flip)
             s_second = 1;
         }
         KeReleaseSpinLock(&s_useLock, q);
+        Ev(behind ? '2' : 'f', b, flip, alloc->m_mwWaitPa ? alloc->m_mwWaitValue : -1);
         if (behind) return true;
     }
     if (s_ready) KeWaitForSingleObject(&s_swapped, Executive, KernelMode, FALSE, &limit);
@@ -593,6 +616,7 @@ bool MwDisplay::ShowDirect(CosKmdAllocation *alloc, LONG64 flip)
         KeSetEvent(&s_scanWake, 0, FALSE);
         return true;
     }
+    Ev('n', b, flip, s_ready);
     MwWaitDrawn(alloc);
     if (b != s_front) {
         MwScanSetAddress(s_fbPa[b]);
@@ -945,6 +969,8 @@ void MwDisplay::TimerDpc(PKDPC, PVOID scan, PVOID, PVOID)
     if (s_unreported || !s_vsyncOn) {
         LONG64 q = InterlockedExchange64(&s_flipQpc, 0);
         if (q) MwStatAdd(MW_STAT_FLIP_REPORT, s_tickQpc - q);
+        Ev('r', s_vsyncOn, s_shown, q ? (s_tickQpc - q) / 13 : 0);
+        if (q && s_tickQpc - q > 1300000) s_evDump = 1;
     }
     if (s_vsyncOn) InterlockedExchange(&s_unreported, 0);
     RtlZeroMemory(&s_vsyncData, sizeof(s_vsyncData));
@@ -1092,6 +1118,7 @@ void MwDisplayVsync(bool on)
     if (MwDisplay::s_vsyncOn != on && InterlockedIncrement(&n) <= 40)
         MwLog("gpu: display: vsync interrupt %s (pending flip %llx, shown %llx, unreported %u)\n", on ? "on" : "off",
               (ULONG64)MwDisplay::s_pending, (ULONG64)MwDisplay::s_shown, (ULONG)MwDisplay::s_unreported);
+    if (MwDisplay::s_vsyncOn != on) Ev('v', on, MwDisplay::s_shown, MwDisplay::s_unreported);
     MwDisplay::s_vsyncOn = on;
 }
 
@@ -1573,6 +1600,7 @@ static void MwFlip(CosKmdAllocation *al, UINT segment, LONG64 address, LONG64 re
     MwDisplay::s_flipAddr = report;
     MwDisplay::s_flipSegment = segment;
     InterlockedExchange64(&MwDisplay::s_pending, address ? address : 1);
+    Ev('F', segment, report, address);
     if (MwDisplay::s_active && !(g_MwFlags & 1)) KeInsertQueueDpc(&MwDisplay::s_flipDpc, NULL, NULL);
 }
 
