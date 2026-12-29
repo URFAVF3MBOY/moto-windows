@@ -1007,7 +1007,53 @@ static VKAPI_ATTR VkResult VKAPI_CALL s_View(VkDevice d, const VkImageViewCreate
     return si_View(d, &c, a, v);
 }
 
-static PFN_vkVoidFunction host_fn(VkDevice dev, const char *n)
+typedef struct { uint64_t h; int kind; VkImageCreateInfo ci; uint64_t size; unsigned type; } live_rec;
+static live_rec g_live[8192];
+static SRWLOCK g_livelock = SRWLOCK_INIT;
+static unsigned g_liven[4], g_livegone[4], g_livemiss;
+static PFN_vkCreateImage lv_CI; static PFN_vkDestroyImage lv_DI; static PFN_vkAllocateMemory lv_AM; static PFN_vkFreeMemory lv_FM;
+static void live_report(void)
+{
+    static struct { live_rec r; int n; } t[64]; int nt = 0;
+    fprintf(stderr, "pvr_vk: live: images %u - %u, big memory %u - %u, unknown destroyed %u\n", g_liven[1], g_livegone[1], g_liven[2], g_livegone[2], g_livemiss);
+    for (int i = 0; i < 8192; i++) {
+        live_rec *r = &g_live[i]; int k;
+        if (!r->kind) continue;
+        for (k = 0; k < nt; k++)
+            if (t[k].r.kind == r->kind && t[k].r.size == r->size && t[k].r.type == r->type && t[k].r.ci.format == r->ci.format && t[k].r.ci.usage == r->ci.usage &&
+                t[k].r.ci.flags == r->ci.flags && !memcmp(&t[k].r.ci.extent, &r->ci.extent, sizeof(VkExtent3D)) && t[k].r.ci.samples == r->ci.samples && t[k].r.ci.mipLevels == r->ci.mipLevels) break;
+        if (k == nt) { if (nt == 64) continue; t[nt].r = *r; t[nt++].n = 0; }
+        t[k].n++;
+    }
+    for (int k = 0; k < nt; k++) {
+        const VkImageCreateInfo *c = &t[k].r.ci;
+        if (t[k].n < 4) continue;
+        if (t[k].r.kind == 2) fprintf(stderr, "pvr_vk:   %d x memory %llu type %u\n", t[k].n, (unsigned long long)t[k].r.size, t[k].r.type);
+        else fprintf(stderr, "pvr_vk:   %d x image %ux%u format %d mips %u samples %d usage %x flags %x tiling %d\n", t[k].n, c->extent.width, c->extent.height, c->format, c->mipLevels, c->samples, c->usage, c->flags, c->tiling);
+    }
+}
+static void live_add(int kind, uint64_t h, const VkImageCreateInfo *ci, uint64_t size, unsigned type)
+{
+    AcquireSRWLockExclusive(&g_livelock);
+    for (int i = 0; i < 8192; i++) if (!g_live[i].kind) {
+        memset(&g_live[i], 0, sizeof(g_live[i])); g_live[i].kind = kind; g_live[i].h = h; g_live[i].size = size; g_live[i].type = type; if (ci) g_live[i].ci = *ci; break; }
+    if (++g_liven[kind] % 64 == 0 && kind == 1) live_report();
+    ReleaseSRWLockExclusive(&g_livelock);
+}
+static void live_del(int kind, uint64_t h)
+{
+    if (!h) return;
+    AcquireSRWLockExclusive(&g_livelock);
+    int i = 0; while (i < 8192 && !(g_live[i].kind == kind && g_live[i].h == h)) i++;
+    if (i < 8192) { g_live[i].kind = 0; g_livegone[kind]++; } else if (kind == 1) g_livemiss++;
+    ReleaseSRWLockExclusive(&g_livelock);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL live_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *o) { VkResult r = lv_CI(d, ci, a, o); if (!r) live_add(1, (uint64_t)*o, ci, 0, 0); return r; }
+static VKAPI_ATTR void VKAPI_CALL live_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks *a) { live_del(1, (uint64_t)i); lv_DI(d, i, a); }
+static VKAPI_ATTR VkResult VKAPI_CALL live_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *o) { VkResult r = lv_AM(d, ai, a, o); if (!r && ai->allocationSize >= 1 << 20) live_add(2, (uint64_t)*o, NULL, ai->allocationSize, ai->memoryTypeIndex); return r; }
+static VKAPI_ATTR void VKAPI_CALL live_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { live_del(2, (uint64_t)m); lv_FM(d, m, a); }
+
+static PFN_vkVoidFunction host_fn2(VkDevice dev, const char *n)
 {
 #define SI(name, var, fn) if (!strcmp(n, name)) { if (!var) *(void **)&var = (void *)g_vgdpa(dev, name); \
         if (!si_Bind) si_Bind = (PFN_vkBindImageMemory)g_vgdpa(dev, "vkBindImageMemory"); \
@@ -1033,6 +1079,17 @@ static PFN_vkVoidFunction host_fn(VkDevice dev, const char *n)
         return h_next_AllocateMemory ? (PFN_vkVoidFunction)h_AllocateMemory : NULL;
     }
     return NULL;
+}
+
+static PFN_vkVoidFunction host_fn(VkDevice dev, const char *n)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("PVR_VK_LIVE") != NULL;
+    PFN_vkVoidFunction f = host_fn2(dev, n);
+#define LV(name, var, fn) if (on && !strcmp(n, name)) { *(void **)&var = (void *)(f ? f : g_vgdpa(dev, n)); return (PFN_vkVoidFunction)fn; }
+    LV("vkCreateImage", lv_CI, live_CreateImage) LV("vkDestroyImage", lv_DI, live_DestroyImage)
+    LV("vkAllocateMemory", lv_AM, live_AllocateMemory) LV("vkFreeMemory", lv_FM, live_FreeMemory)
+    return f;
 }
 
 static PFN_vkVoidFunction wsi_fn(const char *n)

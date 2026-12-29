@@ -601,6 +601,44 @@ mw_shares_direct(Device *dev)
    return yes;
 }
 
+static HRESULT
+mw_present_context(Device *dev)
+{
+   if (dev->mw_context)
+      return S_OK;
+   D3DDDICB_CREATECONTEXTVIRTUAL cc;
+   memset(&cc, 0, sizeof(cc));
+   cc.NodeOrdinal = 0;
+   cc.EngineAffinity = 1;
+   HRESULT hr = dev->KTCallbacks.pfnCreateContextVirtualCb ?
+                dev->KTCallbacks.pfnCreateContextVirtualCb(dev->hDevice, &cc) : E_NOTIMPL;
+   mw_log("present context: %08lx", (unsigned long)hr);
+   if (SUCCEEDED(hr))
+      dev->mw_context = cc.hContext;
+   return hr;
+}
+
+static void
+mw_runtime_cleanup(Device *dev)
+{
+   const UINT64 now = GetTickCount64();
+   if (dev->mw_cleaned == now || dev->mw_noclean)
+      return;
+   dev->mw_cleaned = now;
+   if (!dev->KTCallbacks.pfnRenderCb || FAILED(mw_present_context(dev))) {
+      dev->mw_noclean = true;
+      return;
+   }
+   D3DDDICB_RENDER rc;
+   memset(&rc, 0, sizeof(rc));
+   rc.hContext = dev->mw_context;
+   HRESULT hr = dev->KTCallbacks.pfnRenderCb(dev->hDevice, &rc);
+   if (FAILED(hr)) {
+      MW_LOG_FIRST(4, "runtime clean-up: %08lx", (unsigned long)hr);
+      dev->mw_noclean = true;
+   }
+}
+
 template <int K, typename F> struct mw_wrap;
 template <int K, typename... A> struct mw_wrap<K, void (APIENTRY *)(D3D10DDI_HDEVICE, A...)> {
    static void (APIENTRY *orig)(D3D10DDI_HDEVICE, A...);
@@ -614,6 +652,7 @@ template <int K, typename... A> struct mw_wrap<K, void (APIENTRY *)(D3D10DDI_HDE
       orig(h, a...);
       if (K == 5 || K == 6 || K == 8 || K == 9)
          mw_xfer_wait(dev);
+      mw_runtime_cleanup(dev);
    }
 };
 template <int K, typename... A>
@@ -730,6 +769,14 @@ mw_destroy(D3D10DDI_HDEVICE h)
    mw_destroy_orig(h);
 }
 
+static void (APIENTRY *mw_query_end_orig)(D3D10DDI_HDEVICE, D3D10DDI_HQUERY);
+static void APIENTRY
+mw_query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY q)
+{
+   mw_query_end_orig(h, q);
+   mw_runtime_cleanup(CastDevice(h));
+}
+
 static void (APIENTRY *mw_flush_orig)(D3D10DDI_HDEVICE);
 static void APIENTRY
 mw_flush(D3D10DDI_HDEVICE h)
@@ -768,6 +815,8 @@ mw_hook_device_funcs(D3D10DDI_DEVICEFUNCS *f)
    f->pfnDestroyRenderTargetView = mw_rtv_gone;
    mw_flush_orig = f->pfnFlush;
    f->pfnFlush = mw_flush;
+   mw_query_end_orig = f->pfnQueryEnd;
+   f->pfnQueryEnd = mw_query_end;
    mw_destroy_orig = f->pfnDestroyDevice;
    f->pfnDestroyDevice = mw_destroy;
 }
@@ -1235,18 +1284,9 @@ mw_present_allocation(Device *dev, DXGI_DDI_ARG_PRESENT *pPresentData, Resource 
       mw_shared_bump(target->resource);
    }
 
-   if (!dev->mw_context) {
-      D3DDDICB_CREATECONTEXTVIRTUAL cc;
-      memset(&cc, 0, sizeof(cc));
-      cc.NodeOrdinal = 0;
-      cc.EngineAffinity = 1;
-      HRESULT hr = dev->KTCallbacks.pfnCreateContextVirtualCb ?
-                   dev->KTCallbacks.pfnCreateContextVirtualCb(dev->hDevice, &cc) : E_NOTIMPL;
-      mw_log("present context: %08lx", (unsigned long)hr);
-      if (FAILED(hr))
-         return hr;
-      dev->mw_context = cc.hContext;
-   }
+   HRESULT hc = mw_present_context(dev);
+   if (FAILED(hc))
+      return hc;
 
    DXGIDDICB_PRESENT p;
    memset(&p, 0, sizeof(p));

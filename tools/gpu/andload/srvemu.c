@@ -685,15 +685,24 @@ static void dispatch(uint32_t b, uint32_t fn, unsigned char *in, uint32_t insz, 
         return;
     case 6043: case 6038: {
 #if defined(_WIN32) && defined(_M_ARM64)
-        if (fn == 38 && getenv("SRVEMU_STACKS")) {
-            static int shown;
-            if (shown++ < 6) {
+        const char *st = fn == 38 ? getenv("SRVEMU_STACKS") : NULL;
+        if (st) {
+            static int shown, seen;
+            const uint64_t want = strtoull(st, NULL, 16);
+            const int hit = want < 0x1000 || (want == IN(uint64_t, 8) && ++seen > 12);
+            if (hit && shown++ < 6) {
                 ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
                 uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
                 fprintf(stderr, "srvemu: XRESERVE %u stack scan:", shown);
                 int k = 0;
-                for (uintptr_t *w = (uintptr_t *)sp; (uintptr_t)(w + 1) <= hi && k < 24; w++) {
+                for (uintptr_t *w = (uintptr_t *)sp; (uintptr_t)(w + 1) <= hi && k < 160; w++) {
                     uintptr_t off; const char *m = elf_where(*w, &off);
+                    MEMORY_BASIC_INFORMATION mi; char n[MAX_PATH];
+                    if (!m && *w > 0x10000 && !(*w & 3) && VirtualQuery((void *)*w, &mi, sizeof(mi)) && mi.Type == MEM_IMAGE &&
+                        (mi.Protect & 0xf0) && GetModuleFileNameA((HMODULE)mi.AllocationBase, n, sizeof(n))) {
+                        const char *q = strrchr(n, '\\');
+                        m = q ? q + 1 : n; off = *w - (uintptr_t)mi.AllocationBase;
+                    }
                     if (m) { fprintf(stderr, " %s+0x%llx", m, (unsigned long long)off); k++; }
                 }
                 fprintf(stderr, "\n");
