@@ -50,11 +50,20 @@ static int dpalloc(void)
     __dsb(15); return 1;
 }
 static void dpreset(void) { W(Ifr, 0x208, R(Ifr, 0x208) & ~0x8000u); ms(1); W(Rst, 0xF50, 0x400000); ms(1); W(Ifr, 0x130, 1); ms(1); W(Ifr, 0x134, 1); ms(1); W(Rst, 0xF54, 0x400000); ms(1); W(Ifr, 0x208, R(Ifr, 0x208) | 0x8000); ms(1); }
+static void owed(void)
+{
+    static const ULONG nowhere[7] = { 0x1C000045, 0, 0x00001101, 0, 0x010200C0, 0x09000900, 0x00000800 }; ULONG v = R(Dp[0], 0xD70), n = v >> 1 & 0x7FFF, i; DrbAt = (v >> 17) % DRBS; V("send place", v); if (n >= DRBS) n = 0;
+    for (n = (n + 1) / 2; n; n--) {
+        ULONG s = DrbAt / 2 % (32 * SP); volatile ULONG *d = Drb + 2 * DrbAt, *to = (volatile ULONG *)(Sb[s / 32] + s % 32 * 2048); U64 at = SbP[s / 32] + s % 32 * 2048; for (i = 0; i < 7; i++) to[i] = nowhere[i];
+        d[0] = 28 << 16 | 5; d[1] = 0; d[2] = 28 << 16 | (ULONG)(at >> 32) << 8; d[3] = (ULONG)at; DrbAt = (DrbAt + 2) % DRBS;
+    }
+    __dsb(15);
+}
 static int dpstart(void)
 {
     ULONG i, hi = 0; if ((R(Top, 0xB0) & 0x8000) || !(R(Ifr, 0x208) & 0x8000) || R(Ifr, 0x90) | R(Ifr, 0x94) | R(Ifr, 0xAC) | R(Ifr, 0xC8) | R(Ifr, 0xD8) | R(Ifr, 0xE8)) { S("data block clocks are off, left alone\r\n"); return 0; }
     if (!dpalloc()) { S("no memory for the data block\r\n"); dpfree(); return 0; }
-    dpreset(); V("send place", R(Dp[0], 0xD70)); V("receive place", R(Dp[0], 0xC60));
+    owed();
     for (i = 0; i < sizeof(Tab) / sizeof(Tab[0]); i++) {
         const DPR *r = Tab + i; volatile U8 *b = Dp[r->w]; ULONG v = r->v; U64 p = 0;
         if (r->k == 2) { if (!dpwait(r->w, r->a, r->v, 0)) { V("stopped at step", i); return 0; } continue; }
@@ -65,7 +74,7 @@ static int dpstart(void)
         else if (!r->w && (r->a == 0x12C || (r->a & 0xF8F) == 0xD04 || r->a == 0x10C) && v & 0x1000000) v = (v & ~0xFF000000u) | hi << 24;
         W(b, r->a, r->k ? (R(b, r->a) & r->keep) | v : v);
     }
-    DpIn = DpOut = DpLost = 0; PitAt = DrbAt = 0; DpOn = 1; V("data block started, steps", i); V("  events", R(Dp[0], 0x400)); return 1;
+    DpIn = DpOut = DpLost = 0; PitAt = 0; DpOn = 1; V("data block started, steps", i); V("  events", R(Dp[0], 0x400)); return 1;
 }
 static void dpstop(void)
 {
