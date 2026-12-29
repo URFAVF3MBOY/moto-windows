@@ -388,7 +388,7 @@ jobs:
           $zs = "mesa\src\gallium\drivers\zink\zink_screen.c"
           $c = Get-Content $zs -Raw
           $c = Once $c '#define VK_LIBNAME "vulkan-1.dll"' 1 "zink_screen.c"
-          Set-Content $zs $c.Replace('#define VK_LIBNAME "vulkan-1.dll"', "#ifdef _M_ARM64EC`n#define VK_LIBNAME `"pvr_vkx.dll`"`n#else`n#define VK_LIBNAME `"vulkan-1.dll`"`n#endif")
+          Set-Content $zs $c.Replace('#define VK_LIBNAME "vulkan-1.dll"', "#ifdef _M_ARM64EC`n#define VK_LIBNAME `"pvr_vkx.dll`"`n#else`n#define VK_LIBNAME `"pvr_vk.dll`"`n#endif")
           Add-Content mesa\src\gallium\targets\wgl\wgl.c "`nunsigned mw_umd_flags(void);`nunsigned mw_umd_flags(void) { return 0; }`nvoid mw_thread_priority(void *thread);`nvoid mw_thread_priority(void *thread) { (void)thread; }`nbool mw_is_dwm(void);`nbool mw_is_dwm(void) { return false; }"
           $sf = "mesa\src\gallium\frontends\wgl\stw_framebuffer.c"
           $c = (Get-Content $sf -Raw).Replace("`r`n", "`n")
