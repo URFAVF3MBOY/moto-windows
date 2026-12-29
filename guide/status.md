@@ -11,33 +11,33 @@
 - [x] Audio (speakers)
 - [ ] Audio (USB)
 - [x] Battery status
-- [x] Bluetooth (sound over Bluetooth not tested yet)
+- [x] Bluetooth
 - [x] Brightness
-- [x] Buttons (power, volume)
+- [x] Physical Buttons
 - [ ] Camera
-- [x] Charging (no fast charging yet, 5 V only)
+- [x] Charging (no fast charging yet, 5V only)
 - [x] Clock (RTC)
-- [x] CPU, all 8 cores
+- [x] CPU, all 8 cores start up 
 - [x] CPU speed scaling
 - [N/A] DisplayPort, the port doesn't have the hardware
 - [x] Display
 - [x] Dual boot with Android
 - [N/A] Flashlight, somehow broke this too
-- [x] GPU (phone gets hot in games, cause not known yet, no 32-bit programs yet)
+- [x] GPU (phone gets hot in games, cause not known, no 32-bit programs)
 - [ ] LTE/SMS
 - [x] microSD
 - [ ] Microphone
-- [ ] Sleep (screen off and waking up work, saves little power yet)
+- [ ] Sleep (screen off and waking up work, saves little power)
 - [x] Touchscreen
 - [x] UFS
-- [x] USB (keyboards and mice, no scroll wheel or drives yet)
+- [x] USB (keyboards and mice, no scroll wheel or drives)
 - [ ] Vibration
 - [x] Wi-Fi
 - [N/A] Wireless charging
 
 #### Sensors
 - [ ] Accelerometer
-- [ ] Fingerprint
+- [N/A] Fingerprint, shi broke this too
 - [ ] GPS
 - [ ] Gyroscope
 - [ ] Light sensor
