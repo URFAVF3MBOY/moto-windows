@@ -1,0 +1,5188 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Changed for the MT6855 modem by the moto-windows project. */
+/*
+ * MBIM 1.0 function emulation over the modem AT port. See MbimCore.h.
+ *
+ * One operation runs at a time. An operation is a step machine that issues
+ * at most one AT command per step. AtEngine callbacks only record lines and
+ * results; Pump() advances the machine afterwards, so nothing recurses and
+ * no callback re-enters the engine.
+ *
+ * The commands, their order and the meaning of the answers follow the stock
+ * radio stack in vendor.img: gsm0710muxd (start-up handshake) and
+ * libmtk-ril.so (RmcRadioRequestHandler, RmcNetworkRequestHandler,
+ * RmcDcCommonReqHandler requestSyncApnTable/activatePdn/updatePdnInformation/
+ * confirmPdnUsage, RmcDcReqHandler handleSetInitialAttachApnRequest,
+ * NetAgentService). That stack spreads them over CMUX pipes. Here they share
+ * one channel, so what the modem waits for during an activation (tasks) goes
+ * out between the steps of the activation.
+ *
+ * SMS stays on the store-and-index model MBIM expects (+CNMI=1,1 with
+ * +CMTI and +CMGR) instead of direct delivery with +CNMA acknowledgements.
+ */
+#include "MbimCore.h"
+
+#include <string.h>
+
+#include "MbimProtocol.h"
+
+#define SVC_BASIC 0U
+#define SVC_SMS 1U
+#define SVC_EXTENSIONS 2U
+
+#define JOB_SUBSCRIBER 0x01U
+#define JOB_SMS_SETUP 0x02U
+#define JOB_REGISTRATION 0x04U
+#define JOB_SIGNAL 0x08U
+#define JOB_ATTACH 0x10U
+
+#define REG_CS 0U
+#define REG_PS 1U
+#define REG_UNKNOWN 0xFFU
+#define ATTACH_UNKNOWN 0xFFU
+#define AT_INDEX_NONE 0xFFFFFFFFU
+#define VALUE_UNKNOWN 0xFFFFFFFFU
+#define INTERFACE_NONE 0xFFFFFFFFU
+#define RSSI_THRESHOLD_DEFAULT 3U
+#define SIGNAL_INTERVAL_DEFAULT 5U
+
+enum {
+  RtNone = 0,
+  RtInit,
+  RtTask,
+  RtDeviceCaps,
+  RtSubscriber,
+  RtRadioQuery,
+  RtRadioSet,
+  RtPinQuery,
+  RtPinSet,
+  RtPinList,
+  RtHomeProvider,
+  RtVisibleProviders,
+  RtRegistration,
+  RtRegisterSet,
+  RtPacketQuery,
+  RtPacketSet,
+  RtSignal,
+  RtConnect,
+  RtDisconnect,
+  RtAttach,
+  RtAttachSet,
+  RtSmsSetup,
+  RtSmsConfigQuery,
+  RtSmsConfigSet,
+  RtSmsRead,
+  RtSmsSend,
+  RtSmsDelete,
+  RtSmsStoreStatus
+};
+
+#define STEP_PIN_TAIL 100U
+#define STEP_REG_TAIL 200U
+#define STEP_PACKET_TAIL 300U
+#define STEP_SMS_CONFIG_TAIL 400U
+#define STEP_ACCESS 500U
+
+enum {
+  CpinUnknown = 0,
+  CpinReady,
+  CpinNotInserted,
+  CpinFailure,
+  CpinBusy,
+  CpinError,
+  CpinLockBase = 0x100
+};
+
+typedef struct {
+  const char *Text;
+  uint32_t PinType;
+  uint32_t RetryIndex;
+  bool SimUsable;
+} CPIN_CODE;
+
+static const CPIN_CODE mCpinCodes[] = {
+    {"SIM PIN", MBIM_PIN_TYPE_PIN1, 0, false},
+    {"SIM PUK", MBIM_PIN_TYPE_PUK1, 2, false},
+    {"SIM PIN2", MBIM_PIN_TYPE_PIN2, 1, true},
+    {"SIM PUK2", MBIM_PIN_TYPE_PUK2, 3, true},
+    {"PH-SIM PIN", MBIM_PIN_TYPE_DEVICE_SIM_PIN, 4, false},
+    {"PH-FSIM PIN", MBIM_PIN_TYPE_DEVICE_FIRST_SIM_PIN, 4, false},
+    {"PH-FSIM PUK", MBIM_PIN_TYPE_DEVICE_FIRST_SIM_PUK, 4, false},
+    {"PH-NET PIN", MBIM_PIN_TYPE_NETWORK_PIN, 4, false},
+    {"PH-NET PUK", MBIM_PIN_TYPE_NETWORK_PUK, 4, false},
+    {"PH-NETSUB PIN", MBIM_PIN_TYPE_NETWORK_SUBSET_PIN, 4, false},
+    {"PH-NETSUB PUK", MBIM_PIN_TYPE_NETWORK_SUBSET_PUK, 4, false},
+    {"PH-SP PIN", MBIM_PIN_TYPE_SERVICE_PROVIDER_PIN, 4, false},
+    {"PH-SP PUK", MBIM_PIN_TYPE_SERVICE_PROVIDER_PUK, 4, false},
+    {"PH-CORP PIN", MBIM_PIN_TYPE_CORPORATE_PIN, 4, false},
+    {"PH-CORP PUK", MBIM_PIN_TYPE_CORPORATE_PUK, 4, false}};
+#define CPIN_CODE_COUNT (sizeof(mCpinCodes) / sizeof(mCpinCodes[0]))
+
+static const uint8_t mContextNone[16] = MBIM_CONTEXT_TYPE_NONE_BYTES;
+
+static const uint32_t mBasicCids[] = {
+    MBIM_CID_DEVICE_CAPS,          MBIM_CID_SUBSCRIBER_READY_STATUS,
+    MBIM_CID_RADIO_STATE,          MBIM_CID_PIN,
+    MBIM_CID_PIN_LIST,             MBIM_CID_HOME_PROVIDER,
+    MBIM_CID_PREFERRED_PROVIDERS,  MBIM_CID_VISIBLE_PROVIDERS,
+    MBIM_CID_REGISTER_STATE,       MBIM_CID_PACKET_SERVICE,
+    MBIM_CID_SIGNAL_STATE,         MBIM_CID_CONNECT,
+    MBIM_CID_PROVISIONED_CONTEXTS, MBIM_CID_IP_CONFIGURATION,
+    MBIM_CID_DEVICE_SERVICES,      MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST,
+    MBIM_CID_PACKET_STATISTICS,    MBIM_CID_NETWORK_IDLE_HINT,
+    MBIM_CID_EMERGENCY_MODE};
+static const uint32_t mSmsCids[] = {
+    MBIM_CID_SMS_CONFIGURATION, MBIM_CID_SMS_READ, MBIM_CID_SMS_SEND,
+    MBIM_CID_SMS_DELETE, MBIM_CID_SMS_MESSAGE_STORE_STATUS};
+static const uint32_t mExtensionCids[] = {MBIM_CID_LTE_ATTACH_CONFIG,
+                                          MBIM_CID_LTE_ATTACH_STATUS};
+
+#define CID_LIST(Cids) Cids, (uint32_t)(sizeof(Cids) / sizeof((Cids)[0]))
+static const struct {
+  uint8_t Uuid[16];
+  const uint32_t *Cids;
+  uint32_t Count;
+} mServices[MBIM_CORE_SERVICES] = {
+    [SVC_BASIC] = {MBIM_UUID_BASIC_CONNECT_BYTES, CID_LIST(mBasicCids)},
+    [SVC_SMS] = {MBIM_UUID_SMS_BYTES, CID_LIST(mSmsCids)},
+    [SVC_EXTENSIONS] = {MBIM_UUID_BASIC_CONNECT_EXTENSIONS_BYTES,
+                        CID_LIST(mExtensionCids)}};
+
+typedef struct {
+  const char *Format;
+  const char *Prefix;
+  uint32_t TimeoutMs;
+} AT_ENTRY;
+
+static const AT_ENTRY mAt[MbimAtCount] = {
+    [MbimAtSync] = {"AT", NULL, 5000},
+    [MbimAtResetProfile] = {"ATZ", NULL, 5000},
+    [MbimAtEchoOff] = {"ATE0Q0V1", NULL, 5000},
+    [MbimAtErrorNumeric] = {"AT+CMEE=1", NULL, 5000},
+    [MbimAtImei] = {"AT+CGSN", "+CGSN", 5000},
+    [MbimAtFirmware] = {"AT+CGMR", "+CGMR", 5000},
+    [MbimAtEventIndicators] = {"AT+CMER=1,0,0,2,0", NULL, 5000},
+    [MbimAtSimEvents] = {"AT+ESIMS=1", NULL, 5000},
+    [MbimAtProtocols] = {"AT+ESADM=3", NULL, 5000},
+    [MbimAtBootMode] = {"AT+EBOOT=0", NULL, 5000},
+    [MbimAtCsReport] = {"AT+EREG=3", NULL, 5000},
+    [MbimAtPsReport] = {"AT+EGREG=3", NULL, 5000},
+    [MbimAtContextEvents] = {"AT+CGEREP=1,0", NULL, 5000},
+    [MbimAtSignalReport] = {"AT+ECSQ=1", NULL, 5000},
+    [MbimAtDataAllow] = {"AT+EDATASIM=1", NULL, 5000},
+    [MbimAtDataSim] = {"AT+EIWLPLEN=2", NULL, 5000},
+    [MbimAtDataSettings] = {"AT+ECNCFG=0,0,,0", NULL, 5000},
+    [MbimAtAttachEvents] = {"AT+EIAREG=1", NULL, 5000},
+    [MbimAtRadioOn] = {"AT+EFUN=1", NULL, 30000},
+    [MbimAtRadioOff] = {"AT+EFUN=0", NULL, 30000},
+    [MbimAtRadioQuery] = {"AT+CFUN?", "+CFUN", 5000},
+    [MbimAtPinQuery] = {"AT+CPIN?", "+CPIN", 5000},
+    [MbimAtPinEnter] = {"AT+CPIN=%1q", NULL, 20000},
+    [MbimAtPinUnblock] = {"AT+EPIN1=%1q,%2q", NULL, 20000},
+    [MbimAtPinRetries] = {"AT+EPINC", "+EPINC", 5000},
+    [MbimAtFacilityLock] = {"AT+CLCK=\"SC\",%1u,%2q", "+CLCK", 20000},
+    [MbimAtFacilityQuery] = {"AT+CLCK=\"SC\",2", "+CLCK", 5000},
+    [MbimAtPinChange] = {"AT+CPWD=\"SC\",%1q,%2q", NULL, 20000},
+    [MbimAtImsi] = {"AT+CIMI", "+CIMI", 5000},
+    [MbimAtIccid] = {"AT+ICCID?", "+ICCID", 5000},
+    [MbimAtOwnNumbers] = {"AT+CNUM", "+CNUM", 5000},
+    [MbimAtSimAd] = {"AT+CRSM=176,28589,0,0,4", "+CRSM", 5000},
+    [MbimAtSimSpn] = {"AT+CRSM=176,28486,0,0,17", "+CRSM", 5000},
+    [MbimAtCsQuery] = {"AT+EREG?", "+EREG", 5000},
+    [MbimAtPsQuery] = {"AT+EGREG?", "+EGREG", 5000},
+    [MbimAtCopsNumeric] = {"AT+COPS=3,2", NULL, 5000},
+    [MbimAtCopsLong] = {"AT+COPS=3,0", NULL, 5000},
+    [MbimAtCopsQuery] = {"AT+COPS?", "+COPS", 10000},
+    [MbimAtCopsAuto] = {"AT+COPS=0", NULL, 180000},
+    [MbimAtCopsManual] = {"AT+COPS=1,2,%1q", NULL, 180000},
+    [MbimAtCopsScan] = {"AT+COPS=?", "+COPS", 180000},
+    [MbimAtAttachQuery] = {"AT+CGATT?", "+CGATT", 5000},
+    [MbimAtAttachSet] = {"AT+CGATT=%1u", NULL, 60000},
+    [MbimAtSignal] = {"AT+ECSQ", "+ECSQ", 5000},
+    [MbimAtAccessLock] = {"AT+EAPNLOCK=%1u", NULL, 5000},
+    [MbimAtAccessClear] = {"AT+EAPNSET", "+EAPNSET", 5000},
+    [MbimAtAccessName] = {"AT+EAPNSET=%1q,%2u,%3q,%4q", "+EAPNSET", 5000},
+    [MbimAtAccessParameters] =
+        {"AT+EAPNSET=%1q,%2u,\"type=%3s;protocol=%4s;roaming_protocol=%4s;"
+         "authtype=%5u;carrier_enabled=1;max_conns=0;max_conns_time=0;"
+         "wait_time=0;bearer_bitmask=2147352575;inactive_timer=0\"",
+         "+EAPNSET", 5000},
+    [MbimAtAttachAccess] = {"AT+EIAAPN=%1q,%2u", NULL, 5000},
+    [MbimAtContextActivate] = {"AT+EAPNACT=1,%1q,%2q,%3u,,\"dnn=%1s\",,0", "+CGEV",
+                               150000},
+    [MbimAtContextDeactivate] = {"AT+EAPNACT=0,%1u,1", "+CGEV", 60000},
+    [MbimAtContextConfirm] = {"AT+EAPNACT=%1u,%2u", NULL, 5000},
+    [MbimAtContextCause] = {"AT+EPDN=%1u,\"deact_info\"", "+EPDN", 5000},
+    [MbimAtInterfaceUp] = {"AT+EIF=%1u, \"ifst\", \"up\", %2u", NULL, 5000},
+    [MbimAtInterfaceDown] = {"AT+EIF=%1u, \"ifst\", \"down\", 0", NULL, 5000},
+    [MbimAtInterfaceInfo] = {"AT+EPDN=%1u,\"ifst\",20", "+EPDN", 25000},
+    [MbimAtContextRead] = {"AT+CGCONTRDP=%1u", "+CGCONTRDP", 5000},
+    [MbimAtSmsPduMode] = {"AT+CMGF=0", NULL, 5000},
+    [MbimAtSmsIndications] = {"AT+CNMI=1,1,0,0,1", NULL, 5000},
+    [MbimAtSmsStorageSelect] = {"AT+CPMS=\"SM\",\"SM\",\"SM\"", "+CPMS", 5000},
+    [MbimAtSmsStorage] = {"AT+CPMS?", "+CPMS", 5000},
+    [MbimAtSmscQuery] = {"AT+CSCA?", "+CSCA", 5000},
+    [MbimAtSmscSet] = {"AT+CSCA=%1q,%2u", NULL, 5000},
+    [MbimAtSmsList] = {"AT+CMGL=%1u", "+CMGL", 30000},
+    [MbimAtSmsReadIndex] = {"AT+CMGR=%1u", "+CMGR", 10000},
+    [MbimAtSmsSend] = {"AT+CMGS=%1u,%2q", "+CMGS", 60000},
+    [MbimAtSmsDeleteIndex] = {"AT+CMGD=%1u", NULL, 10000},
+    [MbimAtSmsDeleteFlag] = {"AT+CMGD=1,%1u", NULL, 30000},
+    [MbimAtImsSetup] = {"AT+EIMSCFG=1,0,0,0,1,1", NULL, 5000},
+    [MbimAtRat] = {"AT+ERAT=22,128", NULL, 5000},
+    [MbimAtWifiState] = {"AT+EWIFIEN=\"wlan0\",1,0", NULL, 5000},
+    [MbimAtWifiAssociation] =
+        {"AT+EWIFIASC=\"wlan0\",0,\"0\",\"0\"", NULL, 5000},
+    [MbimAtRfIndex] = {"AT+ERFIDX=1,0", NULL, 5000},
+    [MbimAtImsName] = {"AT+EAPNSET=\"IMS\",1,\"\",\"\"", "+EAPNSET", 5000},
+    [MbimAtImsParameters] =
+        {"AT+EAPNSET=\"IMS\",2,\"type=ims;protocol=IPV4V6;"
+         "roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;"
+         "max_conns_time=0;wait_time=0;bearer_bitmask=2147352575;"
+         "inactive_timer=0\"",
+         "+EAPNSET", 5000},
+    [MbimAtMobileData] = {"AT+ECNCFG=1,0,,0", NULL, 5000},
+    [MbimAtImsConfirm] = {"AT+EIMSPDN= \"confirm\", 0, 0", NULL, 5000},
+    [MbimAtRange] = {"AT+EIF=%1u, \"ipadd\", 2, \"%2s:%3s/64\", 0", NULL, 5000},
+};
+
+static const uint32_t mInitSequence[] = {
+    MbimAtResetProfile,  MbimAtEchoOff,      MbimAtErrorNumeric,
+    MbimAtImei,          MbimAtFirmware,     MbimAtEventIndicators,
+    MbimAtSimEvents,     MbimAtProtocols,    MbimAtBootMode,
+    MbimAtRadioOff,      MbimAtCsReport,     MbimAtPsReport,
+    MbimAtContextEvents, MbimAtAttachEvents, MbimAtSignalReport,
+    MbimAtDataAllow,     MbimAtDataSim,      MbimAtDataSettings,
+    MbimAtImsSetup,      MbimAtRat,          MbimAtWifiState,
+    MbimAtWifiAssociation, MbimAtRfIndex};
+#define INIT_SEQUENCE_COUNT (sizeof(mInitSequence) / sizeof(mInitSequence[0]))
+
+static uint32_t Rd32(const uint8_t *P) {
+  return (uint32_t)P[0] | ((uint32_t)P[1] << 8) | ((uint32_t)P[2] << 16) |
+         ((uint32_t)P[3] << 24);
+}
+
+static void Wr32(uint8_t *P, uint32_t V) {
+  P[0] = (uint8_t)V;
+  P[1] = (uint8_t)(V >> 8);
+  P[2] = (uint8_t)(V >> 16);
+  P[3] = (uint8_t)(V >> 24);
+}
+
+static size_t StrLen(const char *S, size_t Max) {
+  size_t N = 0;
+  if (S == NULL) {
+    return 0;
+  }
+  while (N < Max && S[N] != '\0') {
+    N++;
+  }
+  return N;
+}
+
+static void StrSet(char *Dst, size_t Cap, const char *Src, size_t Len) {
+  if (Cap == 0) {
+    return;
+  }
+  if (Len >= Cap) {
+    Len = Cap - 1;
+  }
+  if (Len != 0) {
+    memcpy(Dst, Src, Len);
+  }
+  Dst[Len] = '\0';
+}
+
+static bool StrSame(const char *A, const char *B, size_t Max) {
+  size_t LA = StrLen(A, Max);
+  size_t LB = StrLen(B, Max);
+  return LA == LB && (LA == 0 || memcmp(A, B, LA) == 0);
+}
+
+static bool IsDigit(char C) { return C >= '0' && C <= '9'; }
+
+static bool AllDigits(const char *S, size_t N) {
+  size_t I;
+  if (N == 0) {
+    return false;
+  }
+  for (I = 0; I < N; I++) {
+    if (!IsDigit(S[I])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int HexValue(char C) {
+  if (C >= '0' && C <= '9') {
+    return C - '0';
+  }
+  if (C >= 'a' && C <= 'f') {
+    return C - 'a' + 10;
+  }
+  if (C >= 'A' && C <= 'F') {
+    return C - 'A' + 10;
+  }
+  return -1;
+}
+
+static size_t HexDecode(const char *S, size_t N, uint8_t *Out, size_t Cap) {
+  size_t I;
+  if ((N & 1U) != 0 || N / 2U > Cap) {
+    return SIZE_MAX;
+  }
+  for (I = 0; I < N; I += 2) {
+    int Hi = HexValue(S[I]);
+    int Lo = HexValue(S[I + 1]);
+    if (Hi < 0 || Lo < 0) {
+      return SIZE_MAX;
+    }
+    Out[I / 2U] = (uint8_t)((Hi << 4) | Lo);
+  }
+  return N / 2U;
+}
+
+static bool UuidEqual(const uint8_t *A, const uint8_t *B) {
+  return memcmp(A, B, 16) == 0;
+}
+
+static uint32_t ServiceByUuid(const uint8_t *Uuid) {
+  uint32_t I;
+  for (I = 0; I < MBIM_CORE_SERVICES && !UuidEqual(Uuid, mServices[I].Uuid);
+       I++) {
+  }
+  return I;
+}
+
+typedef struct {
+  uint8_t *Buf;
+  size_t Cap;
+  size_t Len;
+  bool Overflow;
+} MW;
+
+static void MwInit(MW *W, uint8_t *Buf, size_t Cap) {
+  W->Buf = Buf;
+  W->Cap = Cap;
+  W->Len = 0;
+  W->Overflow = false;
+}
+
+static bool MwRoom(MW *W, size_t N) {
+  if (W->Overflow || N > W->Cap - W->Len) {
+    W->Overflow = true;
+    return false;
+  }
+  return true;
+}
+
+static void MwU32(MW *W, uint32_t V) {
+  if (MwRoom(W, 4)) {
+    Wr32(W->Buf + W->Len, V);
+    W->Len += 4;
+  }
+}
+
+static void MwU64(MW *W, uint64_t V) {
+  MwU32(W, (uint32_t)V);
+  MwU32(W, (uint32_t)(V >> 32));
+}
+
+static void MwBytes(MW *W, const void *Data, size_t N) {
+  if (N != 0 && MwRoom(W, N)) {
+    memcpy(W->Buf + W->Len, Data, N);
+    W->Len += N;
+  }
+}
+
+static void MwPad(MW *W) {
+  while ((W->Len & 3U) != 0) {
+    if (!MwRoom(W, 1)) {
+      return;
+    }
+    W->Buf[W->Len++] = 0;
+  }
+}
+
+static void MwSet32(MW *W, size_t Pos, uint32_t V) {
+  if (!W->Overflow && Pos + 4U <= W->Len) {
+    Wr32(W->Buf + Pos, V);
+  }
+}
+
+static size_t MwOl(MW *W) {
+  size_t Pos = W->Len;
+  MwU32(W, 0);
+  MwU32(W, 0);
+  return Pos;
+}
+
+static void MwOlBytes(MW *W, size_t OlPos, size_t Base, const void *Data,
+                      size_t N) {
+  size_t Start;
+  if (N == 0) {
+    return;
+  }
+  MwPad(W);
+  Start = W->Len;
+  MwBytes(W, Data, N);
+  MwSet32(W, OlPos, (uint32_t)(Start - Base));
+  MwSet32(W, OlPos + 4U, (uint32_t)N);
+  MwPad(W);
+}
+
+static void MwOlString(MW *W, size_t OlPos, size_t Base, const char *S,
+                       size_t MaxChars) {
+  size_t N = StrLen(S, MaxChars);
+  size_t Start;
+  size_t I;
+  if (N == 0) {
+    return;
+  }
+  MwPad(W);
+  Start = W->Len;
+  for (I = 0; I < N; I++) {
+    if (!MwRoom(W, 2)) {
+      return;
+    }
+    W->Buf[W->Len++] = (uint8_t)S[I];
+    W->Buf[W->Len++] = 0;
+  }
+  MwSet32(W, OlPos, (uint32_t)(Start - Base));
+  MwSet32(W, OlPos + 4U, (uint32_t)(N * 2U));
+  MwPad(W);
+}
+
+static bool InU32(const uint8_t *B, size_t Len, size_t Off, uint32_t *V) {
+  if (Off > Len || Len - Off < 4U) {
+    return false;
+  }
+  *V = Rd32(B + Off);
+  return true;
+}
+
+static bool InOl(const uint8_t *B, size_t Len, size_t Base, size_t OlOff,
+                 size_t *Abs, size_t *Size) {
+  uint32_t Off;
+  uint32_t N;
+  if (!InU32(B, Len, Base + OlOff, &Off) ||
+      !InU32(B, Len, Base + OlOff + 4U, &N)) {
+    return false;
+  }
+  *Size = N;
+  *Abs = 0;
+  if (N == 0) {
+    return true;
+  }
+  if (Off > Len || Base > Len - Off || N > Len - (Base + Off)) {
+    return false;
+  }
+  *Abs = Base + Off;
+  return true;
+}
+
+#define IN_OK 0
+#define IN_MALFORMED 1
+#define IN_UNSUPPORTED 2
+
+static int InOlString(const uint8_t *B, size_t Len, size_t Base, size_t OlOff,
+                      char *Out, size_t Cap) {
+  size_t Abs;
+  size_t Size;
+  size_t I;
+  Out[0] = '\0';
+  if (!InOl(B, Len, Base, OlOff, &Abs, &Size)) {
+    return IN_MALFORMED;
+  }
+  if ((Size & 1U) != 0) {
+    return IN_MALFORMED;
+  }
+  if (Size / 2U >= Cap) {
+    return IN_UNSUPPORTED;
+  }
+  for (I = 0; I < Size / 2U; I++) {
+    uint8_t Lo = B[Abs + I * 2U];
+    uint8_t Hi = B[Abs + I * 2U + 1U];
+    if (Hi != 0 || Lo < 0x20U || Lo > 0x7EU) {
+      return IN_UNSUPPORTED;
+    }
+    Out[I] = (char)Lo;
+  }
+  Out[Size / 2U] = '\0';
+  return IN_OK;
+}
+
+typedef struct {
+  uint32_t U;
+  const char *S;
+} AT_ARG;
+
+static bool PutChar(char *Out, size_t Cap, size_t *O, char C) {
+  if (*O + 1U >= Cap) {
+    return false;
+  }
+  Out[(*O)++] = C;
+  return true;
+}
+
+static bool PutText(char *Out, size_t Cap, size_t *O, const char *S) {
+  while (*S != '\0') {
+    if (!PutChar(Out, Cap, O, *S++)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool PutQuoted(char *Out, size_t Cap, size_t *O, const char *S) {
+  if (!PutChar(Out, Cap, O, '"')) {
+    return false;
+  }
+  for (; *S != '\0'; S++) {
+    if (*S < 0x20 || *S > 0x7E) {
+      return false;
+    }
+    if (*S == '"' || *S == '\\') {
+      if (!PutText(Out, Cap, O, *S == '"' ? "\\22" : "\\5C")) {
+        return false;
+      }
+    } else if (!PutChar(Out, Cap, O, *S)) {
+      return false;
+    }
+  }
+  return PutChar(Out, Cap, O, '"');
+}
+
+static bool AtFormat(char *Out, size_t Cap, const char *Format,
+                     const AT_ARG *Args, size_t ArgCount) {
+  size_t O = 0;
+  for (; *Format != '\0'; Format++) {
+    const AT_ARG *Arg;
+    bool Room;
+    if (*Format != '%') {
+      if (!PutChar(Out, Cap, &O, *Format)) {
+        return false;
+      }
+      continue;
+    }
+    if (Format[1] < '1' || (size_t)(Format[1] - '1') >= ArgCount) {
+      return false;
+    }
+    Arg = &Args[Format[1] - '1'];
+    Format += 2;
+    if (*Format == 'u') {
+      char Digits[11];
+      size_t N = sizeof(Digits) - 1U;
+      uint32_t V = Arg->U;
+      Digits[N] = '\0';
+      do {
+        Digits[--N] = (char)('0' + (V % 10U));
+        V /= 10U;
+      } while (V != 0);
+      Room = PutText(Out, Cap, &O, Digits + N);
+    } else if (*Format == 's' && Arg->S != NULL) {
+      Room = PutText(Out, Cap, &O, Arg->S);
+    } else if (*Format == 'q' && Arg->S != NULL) {
+      Room = PutQuoted(Out, Cap, &O, Arg->S);
+    } else {
+      return false;
+    }
+    if (!Room) {
+      return false;
+    }
+  }
+  Out[O] = '\0';
+  return true;
+}
+
+typedef struct {
+  const char *P;
+  size_t N;
+  bool Quoted;
+} FIELD;
+
+#define MAX_FIELDS 16U
+
+static void AtBody(const char *Line, size_t Len, const char **Body,
+                   size_t *BodyLen) {
+  size_t I;
+  *Body = Line;
+  *BodyLen = Len;
+  if (Len == 0 || Line[0] != '+') {
+    return;
+  }
+  for (I = 1; I < Len && I < 24U; I++) {
+    if (Line[I] == ':') {
+      I++;
+      while (I < Len && Line[I] == ' ') {
+        I++;
+      }
+      *Body = Line + I;
+      *BodyLen = Len - I;
+      return;
+    }
+  }
+}
+
+static bool LineIs(const char *Line, size_t Len, const char *Prefix) {
+  size_t N = StrLen(Prefix, AT_ENGINE_MAX_PREFIX);
+  if (Len < N || memcmp(Line, Prefix, N) != 0) {
+    return false;
+  }
+  return Len == N || Line[N] == ':';
+}
+
+static size_t AtFields(const char *P, size_t N, FIELD *F, size_t Max) {
+  size_t Count = 0;
+  size_t I = 0;
+  while (Count < Max) {
+    FIELD X;
+    while (I < N && P[I] == ' ') {
+      I++;
+    }
+    X.P = P + I;
+    X.N = 0;
+    X.Quoted = false;
+    if (I < N && P[I] == '"') {
+      size_t Start = ++I;
+      while (I < N && P[I] != '"') {
+        I++;
+      }
+      X.P = P + Start;
+      X.N = I - Start;
+      X.Quoted = true;
+      if (I < N) {
+        I++;
+      }
+      while (I < N && P[I] != ',') {
+        I++;
+      }
+    } else {
+      size_t Start = I;
+      size_t End;
+      while (I < N && P[I] != ',') {
+        I++;
+      }
+      End = I;
+      while (End > Start && P[End - 1U] == ' ') {
+        End--;
+      }
+      X.P = P + Start;
+      X.N = End - Start;
+    }
+    F[Count++] = X;
+    if (I >= N) {
+      break;
+    }
+    I++;
+  }
+  return Count;
+}
+
+static bool FieldU32(const FIELD *F, uint32_t *V) {
+  uint32_t Value = 0;
+  size_t I;
+  if (F->N == 0 || F->N > 9U) {
+    return false;
+  }
+  for (I = 0; I < F->N; I++) {
+    if (!IsDigit(F->P[I])) {
+      return false;
+    }
+    Value = Value * 10U + (uint32_t)(F->P[I] - '0');
+  }
+  *V = Value;
+  return true;
+}
+
+static bool FieldI32(const FIELD *F, int32_t *V) {
+  FIELD Magnitude = *F;
+  uint32_t U;
+  bool Negative = false;
+  if (Magnitude.N != 0 && Magnitude.P[0] == '-') {
+    Negative = true;
+    Magnitude.P++;
+    Magnitude.N--;
+  }
+  if (!FieldU32(&Magnitude, &U) || U > 0x7FFFFFFFU) {
+    return false;
+  }
+  *V = Negative ? -(int32_t)U : (int32_t)U;
+  return true;
+}
+
+static void FieldCopyPrintable(const FIELD *F, char *Out, size_t Cap) {
+  size_t O = 0;
+  size_t I;
+  for (I = 0; I < F->N && O + 1U < Cap; I++) {
+    char C = F->P[I];
+    if (C >= 0x20 && C <= 0x7E) {
+      Out[O++] = C;
+    }
+  }
+  Out[O] = '\0';
+}
+
+static void CopyIdentity(char *Out, size_t Cap, const char *Line, size_t Len) {
+  const char *Body;
+  size_t BodyLen;
+  FIELD F;
+  AtBody(Line, Len, &Body, &BodyLen);
+  F.P = Body;
+  F.N = BodyLen;
+  F.Quoted = false;
+  if (BodyLen >= 2U && Body[0] == '"' && Body[BodyLen - 1U] == '"') {
+    F.P = Body + 1;
+    F.N = BodyLen - 2U;
+  }
+  FieldCopyPrintable(&F, Out, Cap);
+}
+
+static bool ParseDotted(const char *S, size_t N, uint8_t *Out, size_t *Count) {
+  size_t I = 0;
+  size_t C = 0;
+  while (I < N) {
+    uint32_t V = 0;
+    size_t D = 0;
+    while (I < N && IsDigit(S[I])) {
+      V = V * 10U + (uint32_t)(S[I] - '0');
+      if (++D > 3U) {
+        return false;
+      }
+      I++;
+    }
+    if (D == 0 || V > 255U || C >= 32U) {
+      return false;
+    }
+    Out[C++] = (uint8_t)V;
+    if (I == N) {
+      break;
+    }
+    if (S[I] != '.' || ++I == N) {
+      return false;
+    }
+  }
+  *Count = C;
+  return C != 0;
+}
+
+static uint32_t PrefixFromMask(const uint8_t *Mask, size_t N) {
+  uint32_t Bits = 0;
+  size_t I;
+  for (I = 0; I < N; I++) {
+    uint8_t B = Mask[I];
+    while ((B & 0x80U) != 0) {
+      Bits++;
+      B = (uint8_t)(B << 1);
+    }
+    if (Mask[I] != 0xFFU) {
+      break;
+    }
+  }
+  return Bits;
+}
+
+static bool AllZero(const uint8_t *B, size_t N) {
+  size_t I;
+  for (I = 0; I < N; I++) {
+    if (B[I] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool FieldIs(const FIELD *F, const char *Text) {
+  const size_t N = StrLen(Text, 16);
+  return F->N == N && memcmp(F->P, Text, N) == 0;
+}
+
+static uint32_t ParseAddress(const char *S, size_t N, uint8_t Addr[16],
+                             uint32_t *Prefix) {
+  const char *Slash = N != 0 ? memchr(S, '/', N) : NULL;
+  FIELD Length = {NULL, 0, false};
+  uint8_t D[32];
+  size_t Count;
+  uint32_t Bits = 0;
+  if (Slash != NULL) {
+    Length.P = Slash + 1;
+    Length.N = N - (size_t)(Slash + 1 - S);
+    N = (size_t)(Slash - S);
+  }
+  if (!ParseDotted(S, N, D, &Count)) {
+    return 0;
+  }
+  if (Count == 4U || Count == 8U) {
+    memcpy(Addr, D, 4);
+    *Prefix = 32;
+    return 4;
+  }
+  if (Count != 16U && Count != 32U) {
+    return 0;
+  }
+  memcpy(Addr, D, 16);
+  if (Count == 32U) {
+    Bits = PrefixFromMask(D + 16, 16);
+  } else if (Slash != NULL && !FieldU32(&Length, &Bits)) {
+    return 0;
+  }
+  *Prefix = Bits != 0 && Bits <= 128U ? Bits : 64U;
+  return 6;
+}
+
+static void IpSetAddress(MBIM_CORE_IP_INFO *Ip, uint32_t Family,
+                         const uint8_t *Addr, uint32_t Prefix) {
+  if (Family == 4 && !Ip->V4.Present && !AllZero(Addr, 4)) {
+    Ip->V4.Present = true;
+    memcpy(Ip->V4.Address, Addr, 4);
+    Ip->V4.PrefixLength = Prefix;
+  } else if (Family == 6 && !Ip->V6.Present && !AllZero(Addr, 16)) {
+    Ip->V6.Present = true;
+    memcpy(Ip->V6.Address, Addr, 16);
+    Ip->V6.PrefixLength = Prefix;
+  }
+}
+
+static void IpAddDns(MBIM_CORE_IP_INFO *Ip, uint32_t Family,
+                     const uint8_t *Addr) {
+  uint32_t I;
+  if (Family == 4 && !AllZero(Addr, 4)) {
+    for (I = 0; I < Ip->V4.DnsCount; I++) {
+      if (memcmp(Ip->V4.Dns[I], Addr, 4) == 0) {
+        return;
+      }
+    }
+    if (Ip->V4.DnsCount < MBIM_CORE_MAX_DNS) {
+      memcpy(Ip->V4.Dns[Ip->V4.DnsCount++], Addr, 4);
+    }
+  } else if (Family == 6 && !AllZero(Addr, 16)) {
+    for (I = 0; I < Ip->V6.DnsCount; I++) {
+      if (memcmp(Ip->V6.Dns[I], Addr, 16) == 0) {
+        return;
+      }
+    }
+    if (Ip->V6.DnsCount < MBIM_CORE_MAX_DNS) {
+      memcpy(Ip->V6.Dns[Ip->V6.DnsCount++], Addr, 16);
+    }
+  }
+}
+
+static uint32_t CpinPinType(uint32_t Cpin) {
+  if (Cpin >= CpinLockBase && Cpin - CpinLockBase < CPIN_CODE_COUNT) {
+    return mCpinCodes[Cpin - CpinLockBase].PinType;
+  }
+  return MBIM_PIN_TYPE_NONE;
+}
+
+static bool CpinSimUsable(uint32_t Cpin) {
+  if (Cpin == CpinReady) {
+    return true;
+  }
+  if (Cpin >= CpinLockBase && Cpin - CpinLockBase < CPIN_CODE_COUNT) {
+    return mCpinCodes[Cpin - CpinLockBase].SimUsable;
+  }
+  return false;
+}
+
+static bool CpinLocked(uint32_t Cpin) {
+  return Cpin >= CpinLockBase && !CpinSimUsable(Cpin);
+}
+
+static bool SimBlocked(const MBIM_CORE *C) {
+  return CpinPinType(C->Cpin) == MBIM_PIN_TYPE_PUK1 && C->Retries[2] == 0;
+}
+
+static uint32_t CpinFromText(const char *S, size_t N) {
+  size_t I;
+  if (N == 5U && memcmp(S, "READY", 5) == 0) {
+    return CpinReady;
+  }
+  for (I = 0; I < CPIN_CODE_COUNT; I++) {
+    if (StrLen(mCpinCodes[I].Text, 32) == N &&
+        memcmp(mCpinCodes[I].Text, S, N) == 0) {
+      return CpinLockBase + (uint32_t)I;
+    }
+  }
+  if ((N == 12U && memcmp(S, "NOT INSERTED", 12) == 0) ||
+      (N == 7U && memcmp(S, "REMOVED", 7) == 0)) {
+    return CpinNotInserted;
+  }
+  if (N == 15U && memcmp(S, "CARD_RESTRICTED", 15) == 0) {
+    return CpinFailure;
+  }
+  if (N == 9U && memcmp(S, "NOT READY", 9) == 0) {
+    return CpinBusy;
+  }
+  return CpinUnknown;
+}
+
+static uint32_t CpinFromError(AT_RESULT Result, uint32_t Error) {
+  if (Result == AtResultCmeError) {
+    switch (Error) {
+    case 10:
+      return CpinNotInserted;
+    case 13:
+    case 15:
+      return CpinFailure;
+    case 14:
+      return CpinBusy;
+    default:
+      break;
+    }
+  }
+  return CpinError;
+}
+
+static uint32_t StatusFromAt(AT_RESULT Result, uint32_t Error) {
+  switch (Result) {
+  case AtResultOk:
+  case AtResultConnect:
+    return MBIM_STATUS_SUCCESS;
+  case AtResultBusy:
+    return MBIM_STATUS_BUSY;
+  case AtResultCmeError:
+    switch (Error) {
+    case 3:
+      return MBIM_STATUS_OPERATION_NOT_ALLOWED;
+    case 4:
+      return MBIM_STATUS_NO_DEVICE_SUPPORT;
+    case 10:
+      return MBIM_STATUS_SIM_NOT_INSERTED;
+    case 11:
+    case 12:
+    case 17:
+    case 18:
+      return MBIM_STATUS_PIN_REQUIRED;
+    case 13:
+    case 15:
+      return MBIM_STATUS_BAD_SIM;
+    case 14:
+      return MBIM_STATUS_BUSY;
+    case 20:
+      return MBIM_STATUS_MEMORY_FULL;
+    case 21:
+      return MBIM_STATUS_INVALID_MEMORY_INDEX;
+    case 30:
+      return MBIM_STATUS_NOT_REGISTERED;
+    default:
+      return MBIM_STATUS_FAILURE;
+    }
+  case AtResultCmsError:
+    switch (Error) {
+    case 302:
+      return MBIM_STATUS_OPERATION_NOT_ALLOWED;
+    case 303:
+      return MBIM_STATUS_NO_DEVICE_SUPPORT;
+    case 304:
+      return MBIM_STATUS_INVALID_PARAMETERS;
+    case 310:
+      return MBIM_STATUS_SIM_NOT_INSERTED;
+    case 311:
+    case 312:
+    case 316:
+    case 317:
+    case 318:
+      return MBIM_STATUS_PIN_REQUIRED;
+    case 313:
+    case 315:
+      return MBIM_STATUS_BAD_SIM;
+    case 314:
+      return MBIM_STATUS_BUSY;
+    case 321:
+      return MBIM_STATUS_INVALID_MEMORY_INDEX;
+    case 322:
+      return MBIM_STATUS_MEMORY_FULL;
+    case 330:
+      return MBIM_STATUS_SMS_UNKNOWN_SMSC_ADDRESS;
+    case 331:
+      return MBIM_STATUS_NOT_REGISTERED;
+    case 332:
+      return MBIM_STATUS_SMS_NETWORK_TIMEOUT;
+    default:
+      return MBIM_STATUS_FAILURE;
+    }
+  default:
+    return MBIM_STATUS_FAILURE;
+  }
+}
+
+static uint32_t NwErrorFromCause(uint32_t Error) {
+  if ((Error > 0xC00U && Error <= 0xC71U) ||
+      (Error > 0xD00U && Error < 0xDFFU)) {
+    return Error & 0xFFU;
+  }
+  if (Error == 149U) {
+    return 29;
+  }
+  return Error >= 103U && Error <= 146U ? Error - 100U : 0;
+}
+
+static uint32_t NwErrorFromAt(AT_RESULT Result, uint32_t Error) {
+  return Result == AtResultCmeError ? NwErrorFromCause(Error) : 0;
+}
+
+static uint32_t RegKind(uint32_t Stat) {
+  switch (Stat) {
+  case 1:
+  case 6:
+  case 9:
+    return 0;
+  case 5:
+  case 7:
+  case 10:
+    return 1;
+  case 2:
+    return 2;
+  case 3:
+    return 3;
+  case 0:
+  case 8:
+  case 103:
+  case 104:
+    return 4;
+  default:
+    return 5;
+  }
+}
+
+static uint32_t DataClassFromAct(uint32_t Act) {
+  if ((Act & 0x3000U) != 0) {
+    return MBIM_DATA_CLASS_LTE;
+  }
+  if ((Act & 0xE0U) != 0 || (Act & 0x18U) == 0x18U) {
+    return MBIM_DATA_CLASS_HSDPA | MBIM_DATA_CLASS_HSUPA;
+  }
+  if ((Act & 0x10U) != 0) {
+    return MBIM_DATA_CLASS_HSUPA;
+  }
+  if ((Act & 0x08U) != 0) {
+    return MBIM_DATA_CLASS_HSDPA;
+  }
+  if ((Act & 0x04U) != 0) {
+    return MBIM_DATA_CLASS_UMTS;
+  }
+  if ((Act & 0x02U) != 0) {
+    return MBIM_DATA_CLASS_EDGE;
+  }
+  return (Act & 0x01U) != 0 ? MBIM_DATA_CLASS_GPRS : MBIM_DATA_CLASS_NONE;
+}
+
+static void RegistrationNow(const MBIM_CORE *C, uint32_t *State,
+                            uint32_t *DataClass) {
+  static const uint32_t KindToState[6] = {
+      MBIM_REGISTER_STATE_HOME,     MBIM_REGISTER_STATE_ROAMING,
+      MBIM_REGISTER_STATE_SEARCHING, MBIM_REGISTER_STATE_DENIED,
+      MBIM_REGISTER_STATE_DEREGISTERED, MBIM_REGISTER_STATE_UNKNOWN};
+  const uint32_t Ps = RegKind(C->Reg[REG_PS].Stat);
+  const uint32_t Cs = RegKind(C->Reg[REG_CS].Stat);
+  *DataClass = MBIM_DATA_CLASS_NONE;
+  if (Ps <= 1U || Cs <= 1U) {
+    *State = KindToState[Ps <= 1U ? Ps : Cs];
+    *DataClass = DataClassFromAct(C->Reg[Ps <= 1U ? REG_PS : REG_CS].Act);
+    return;
+  }
+  *State = KindToState[Ps < Cs ? Ps : Cs];
+}
+
+static bool Registered(const MBIM_CORE *C) {
+  return RegKind(C->Reg[REG_PS].Stat) <= 1U ||
+         RegKind(C->Reg[REG_CS].Stat) <= 1U;
+}
+
+static uint32_t PacketStateNow(const MBIM_CORE *C) {
+  if (C->SwRadioOn &&
+      (RegKind(C->Reg[REG_PS].Stat) <= 1U || C->AttachState == 1U)) {
+    return MBIM_PACKET_SERVICE_STATE_ATTACHED;
+  }
+  return MBIM_PACKET_SERVICE_STATE_DETACHED;
+}
+
+static uint32_t RejectCauseNow(const MBIM_CORE *C) {
+  if (C->Reg[REG_PS].RejectCause != 0) {
+    return C->Reg[REG_PS].RejectCause;
+  }
+  return Registered(C) ? 0 : C->Reg[REG_CS].RejectCause;
+}
+
+static void SpeedsForClass(uint32_t Class, uint64_t *Up, uint64_t *Down) {
+  if ((Class & MBIM_DATA_CLASS_LTE) != 0) {
+    *Up = 50000000ULL;
+    *Down = 150000000ULL;
+  } else if ((Class & (MBIM_DATA_CLASS_HSDPA | MBIM_DATA_CLASS_HSUPA)) ==
+             (MBIM_DATA_CLASS_HSDPA | MBIM_DATA_CLASS_HSUPA)) {
+    *Up = 5760000ULL;
+    *Down = 14400000ULL;
+  } else if ((Class & MBIM_DATA_CLASS_HSDPA) != 0) {
+    *Up = 384000ULL;
+    *Down = 14400000ULL;
+  } else if ((Class & MBIM_DATA_CLASS_HSUPA) != 0) {
+    *Up = 5760000ULL;
+    *Down = 384000ULL;
+  } else if ((Class & MBIM_DATA_CLASS_UMTS) != 0) {
+    *Up = 384000ULL;
+    *Down = 384000ULL;
+  } else if ((Class & MBIM_DATA_CLASS_EDGE) != 0) {
+    *Up = 236800ULL;
+    *Down = 236800ULL;
+  } else if ((Class & MBIM_DATA_CLASS_GPRS) != 0) {
+    *Up = 85600ULL;
+    *Down = 85600ULL;
+  } else {
+    *Up = 0;
+    *Down = 0;
+  }
+}
+
+static void SignalNow(const MBIM_CORE *C, uint32_t *Rssi, uint32_t *Ber) {
+  const bool Valid = C->SwRadioOn && Registered(C);
+  *Rssi = Valid && C->Rssi <= 31U ? C->Rssi : MBIM_RSSI_UNKNOWN;
+  *Ber = Valid && C->ErrorRate <= 7U ? C->ErrorRate : MBIM_ERROR_RATE_UNKNOWN;
+}
+
+static uint32_t ReadyStateNow(const MBIM_CORE *C) {
+  if (C->ModemState == MbimModemFailed) {
+    return MBIM_SUBSCRIBER_READY_FAILURE;
+  }
+  if (C->ModemState != MbimModemReady || !C->InitDone) {
+    return MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
+  }
+  if (C->SimAbsent || C->Cpin == CpinNotInserted) {
+    return MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED;
+  }
+  if (C->Cpin == CpinFailure || SimBlocked(C)) {
+    return MBIM_SUBSCRIBER_READY_BAD_SIM;
+  }
+  if (CpinLocked(C->Cpin)) {
+    return MBIM_SUBSCRIBER_READY_DEVICE_LOCKED;
+  }
+  if (C->Cpin == CpinError ||
+      (C->Cpin == CpinBusy && C->SimBusyTries >= MBIM_CORE_SIM_BUSY_TRIES)) {
+    return MBIM_SUBSCRIBER_READY_FAILURE;
+  }
+  return CpinSimUsable(C->Cpin) && C->Imsi[0] != '\0'
+             ? MBIM_SUBSCRIBER_READY_INITIALIZED
+             : MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
+}
+
+static bool ThreeDigitMnc(const char *Imsi) {
+  static const char *const Mcc[] = {"302", "310", "311", "312", "313", "314",
+                                    "315", "316", "334", "338", "342", "344",
+                                    "346", "348", "354", "356", "358", "360",
+                                    "365", "376", "708", "722", "732"};
+  size_t I;
+  for (I = 0; I < sizeof(Mcc) / sizeof(Mcc[0]); I++) {
+    if (memcmp(Imsi, Mcc[I], 3) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void HomeProviderId(const MBIM_CORE *C, char *Out, size_t Cap) {
+  size_t Len = StrLen(C->Imsi, sizeof(C->Imsi));
+  uint32_t Mnc = C->MncLength;
+  Out[0] = '\0';
+  if (Len < 6U) {
+    return;
+  }
+  if (Mnc != 2U && Mnc != 3U) {
+    Mnc = ThreeDigitMnc(C->Imsi) ? 3U : 2U;
+  }
+  StrSet(Out, Cap, C->Imsi, 3U + Mnc);
+}
+
+static bool OutPush(MBIM_CORE *C, const uint8_t *Msg, size_t Len) {
+  bool WasEmpty = C->OutUsed == 0;
+  if (Len + 4U > sizeof(C->Out) - C->OutUsed) {
+    return false;
+  }
+  Wr32(C->Out + C->OutUsed, (uint32_t)Len);
+  memcpy(C->Out + C->OutUsed + 4U, Msg, Len);
+  C->OutUsed += Len + 4U;
+  if (WasEmpty && C->Io.ResponseAvailable != NULL) {
+    C->Io.ResponseAvailable(C->Io.Context);
+  }
+  return true;
+}
+
+static void SendStatusMessage(MBIM_CORE *C, uint32_t Type, uint32_t Tid,
+                              uint32_t Value) {
+  uint8_t Msg[MBIM_STATUS_MSG_SIZE];
+  Wr32(Msg, Type);
+  Wr32(Msg + 4, MBIM_STATUS_MSG_SIZE);
+  Wr32(Msg + 8, Tid);
+  Wr32(Msg + 12, Value);
+  (void)OutPush(C, Msg, sizeof(Msg));
+}
+
+static void FunctionError(MBIM_CORE *C, uint32_t Tid, uint32_t Error) {
+  SendStatusMessage(C, MBIM_FUNCTION_ERROR_MSG, Tid, Error);
+}
+
+static void InfoBegin(MBIM_CORE *C, MW *W, bool Indication) {
+  size_t Header = Indication ? MBIM_INDICATE_STATUS_HEADER_SIZE
+                             : MBIM_COMMAND_DONE_HEADER_SIZE;
+  MwInit(W, C->Build + Header, sizeof(C->Build) - Header);
+}
+
+static void SendDoneRaw(MBIM_CORE *C, uint32_t Tid, const uint8_t *Uuid,
+                        uint32_t Cid, uint32_t Status, const MW *W) {
+  uint8_t *M = C->Build;
+  size_t InfoLen = 0;
+  if (W != NULL) {
+    if (W->Overflow) {
+      if (Status == MBIM_STATUS_SUCCESS) {
+        Status = MBIM_STATUS_FAILURE;
+      }
+    } else {
+      InfoLen = W->Len;
+    }
+  }
+  Wr32(M, MBIM_COMMAND_DONE);
+  Wr32(M + 4, (uint32_t)(MBIM_COMMAND_DONE_HEADER_SIZE + InfoLen));
+  Wr32(M + 8, Tid);
+  Wr32(M + 12, 1);
+  Wr32(M + 16, 0);
+  memmove(M + 20, Uuid, 16);
+  Wr32(M + 36, Cid);
+  Wr32(M + 40, Status);
+  Wr32(M + 44, (uint32_t)InfoLen);
+  if (!OutPush(C, M, MBIM_COMMAND_DONE_HEADER_SIZE + InfoLen)) {
+    Wr32(M + 4, MBIM_COMMAND_DONE_HEADER_SIZE);
+    Wr32(M + 40, MBIM_STATUS_FAILURE);
+    Wr32(M + 44, 0);
+    (void)OutPush(C, M, MBIM_COMMAND_DONE_HEADER_SIZE);
+  }
+}
+
+static void SendDone(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
+                     uint32_t Status, const MW *W) {
+  SendDoneRaw(C, Cmd->TransactionId, mServices[Cmd->Service].Uuid, Cmd->Cid,
+              Status, W);
+}
+
+static bool Subscribed(const MBIM_CORE *C, uint32_t Service, uint32_t Cid) {
+  if (C->SubscribeAll || C->SubscribeServiceAll[Service]) {
+    return true;
+  }
+  return Cid < 32U && (C->SubscribeMask[Service] & (1U << Cid)) != 0;
+}
+
+static void SendIndication(MBIM_CORE *C, uint32_t Service, uint32_t Cid,
+                           const MW *W) {
+  uint8_t *M = C->Build;
+  size_t Total;
+  if (!C->Opened || !Subscribed(C, Service, Cid) || W->Overflow) {
+    return;
+  }
+  Total = MBIM_INDICATE_STATUS_HEADER_SIZE + W->Len;
+  if (Total + 4U + MBIM_CORE_INDICATION_HEADROOM >
+      sizeof(C->Out) - C->OutUsed) {
+    return;
+  }
+  Wr32(M, MBIM_INDICATE_STATUS_MSG);
+  Wr32(M + 4, (uint32_t)Total);
+  Wr32(M + 8, 0);
+  Wr32(M + 12, 1);
+  Wr32(M + 16, 0);
+  memcpy(M + 20, mServices[Service].Uuid, 16);
+  Wr32(M + 36, Cid);
+  Wr32(M + 40, (uint32_t)W->Len);
+  (void)OutPush(C, M, Total);
+}
+
+static void BuildDeviceCaps(MBIM_CORE *C, MW *W) {
+  size_t DeviceId;
+  size_t Firmware;
+  size_t Hardware;
+  MwU32(W, MBIM_DEVICE_TYPE_EMBEDDED);
+  MwU32(W, MBIM_CELLULAR_CLASS_GSM);
+  MwU32(W, MBIM_VOICE_CLASS_NO_VOICE);
+  MwU32(W, MBIM_SIM_CLASS_REMOVABLE);
+  MwU32(W, MBIM_DATA_CLASS_GPRS | MBIM_DATA_CLASS_EDGE | MBIM_DATA_CLASS_UMTS |
+               MBIM_DATA_CLASS_HSDPA | MBIM_DATA_CLASS_HSUPA |
+               MBIM_DATA_CLASS_LTE);
+  MwU32(W, MBIM_SMS_CAPS_PDU_RECEIVE | MBIM_SMS_CAPS_PDU_SEND);
+  MwU32(W, MBIM_CTRL_CAPS_REG_MANUAL);
+  MwU32(W, C->Config.MaxSessions);
+  (void)MwOl(W);
+  DeviceId = MwOl(W);
+  Firmware = MwOl(W);
+  Hardware = MwOl(W);
+  MwOlString(W, DeviceId, 0, C->Imei, MBIM_DEVICE_ID_MAX_CHARS);
+  MwOlString(W, Firmware, 0, C->Firmware, MBIM_FIRMWARE_INFO_MAX_CHARS);
+  MwOlString(W, Hardware, 0, C->Config.HardwareInfo,
+             MBIM_HARDWARE_INFO_MAX_CHARS);
+}
+
+static void BuildSubscriber(MBIM_CORE *C, MW *W, uint32_t State) {
+  size_t Imsi;
+  size_t Iccid;
+  size_t Refs;
+  uint32_t Count = State == MBIM_SUBSCRIBER_READY_INITIALIZED
+                       ? C->NumberCount
+                       : 0U;
+  uint32_t I;
+  MwU32(W, State);
+  Imsi = MwOl(W);
+  Iccid = MwOl(W);
+  MwU32(W, 0);
+  MwU32(W, Count);
+  Refs = W->Len;
+  for (I = 0; I < Count; I++) {
+    (void)MwOl(W);
+  }
+  if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    MwOlString(W, Imsi, 0, C->Imsi, MBIM_SUBSCRIBER_ID_MAX_CHARS);
+  }
+  if (State == MBIM_SUBSCRIBER_READY_INITIALIZED ||
+      State == MBIM_SUBSCRIBER_READY_DEVICE_LOCKED) {
+    MwOlString(W, Iccid, 0, C->Iccid, MBIM_SIM_ICCID_MAX_CHARS);
+  }
+  for (I = 0; I < Count; I++) {
+    MwOlString(W, Refs + I * 8U, 0, C->Numbers[I],
+               MBIM_TELEPHONE_NUMBER_MAX_CHARS);
+  }
+}
+
+static void BuildRadio(MBIM_CORE *C, MW *W, bool SwOn) {
+  (void)C;
+  MwU32(W, MBIM_RADIO_ON);
+  MwU32(W, SwOn ? MBIM_RADIO_ON : MBIM_RADIO_OFF);
+}
+
+static void BuildPinInfo(MBIM_CORE *C, MW *W, bool Refused) {
+  uint32_t Type = CpinPinType(C->Cpin);
+  const uint32_t State = Type == MBIM_PIN_TYPE_NONE ? MBIM_PIN_STATE_UNLOCKED
+                                                    : MBIM_PIN_STATE_LOCKED;
+  uint32_t Attempts = MBIM_PIN_ATTEMPTS_UNKNOWN;
+  if (Type != MBIM_PIN_TYPE_NONE) {
+    uint32_t R = mCpinCodes[C->Cpin - CpinLockBase].RetryIndex;
+    if (R < 4U) {
+      Attempts = C->Retries[R];
+    }
+  } else if (Refused) {
+    Type = MBIM_PIN_TYPE_PIN1;
+    Attempts = C->Retries[0];
+  }
+  MwU32(W, SimBlocked(C) ? MBIM_PIN_TYPE_NONE : Type);
+  MwU32(W, State);
+  MwU32(W, Attempts);
+}
+
+static void BuildPinList(MBIM_CORE *C, MW *W) {
+  uint32_t I;
+  MwU32(W, C->Pin1Known ? (C->Pin1Enabled ? MBIM_PIN_MODE_ENABLED
+                                          : MBIM_PIN_MODE_DISABLED)
+                        : MBIM_PIN_MODE_NOT_SUPPORTED);
+  MwU32(W, MBIM_PIN_FORMAT_NUMERIC);
+  MwU32(W, 4);
+  MwU32(W, 8);
+  for (I = 1; I < 10U; I++) {
+    MwU32(W, MBIM_PIN_MODE_NOT_SUPPORTED);
+    MwU32(W, MBIM_PIN_FORMAT_UNKNOWN);
+    MwU32(W, 0);
+    MwU32(W, 0);
+  }
+}
+
+static void BuildProvider(MW *W, const char *Id, uint32_t State,
+                          const char *Name) {
+  size_t Base = W->Len;
+  size_t IdOl;
+  size_t NameOl;
+  IdOl = MwOl(W);
+  MwU32(W, State);
+  NameOl = MwOl(W);
+  MwU32(W, MBIM_CELLULAR_CLASS_GSM);
+  MwU32(W, MBIM_RSSI_UNKNOWN);
+  MwU32(W, MBIM_ERROR_RATE_UNKNOWN);
+  MwOlString(W, IdOl, Base, Id, MBIM_PROVIDER_ID_MAX_CHARS);
+  MwOlString(W, NameOl, Base, Name, MBIM_PROVIDER_NAME_MAX_CHARS);
+}
+
+static void BuildHomeProvider(MBIM_CORE *C, MW *W) {
+  char Id[8];
+  const char *Name = C->Spn;
+  HomeProviderId(C, Id, sizeof(Id));
+  if (Name[0] == '\0' && StrSame(Id, C->ProviderId, sizeof(Id)) &&
+      (RegKind(C->Reg[REG_PS].Stat) == 0U ||
+       RegKind(C->Reg[REG_CS].Stat) == 0U)) {
+    Name = C->ProviderName;
+  }
+  BuildProvider(W, Id, MBIM_PROVIDER_STATE_HOME, Name);
+}
+
+static void BuildProviders(MBIM_CORE *C, MW *W, bool Visible) {
+  char Home[8];
+  uint32_t Count = Visible ? C->ProviderCount : 0U;
+  size_t Refs;
+  uint32_t I;
+  HomeProviderId(C, Home, sizeof(Home));
+  MwU32(W, Count);
+  Refs = W->Len;
+  for (I = 0; I < Count; I++) {
+    (void)MwOl(W);
+  }
+  for (I = 0; I < Count; I++) {
+    const MBIM_CORE_PROVIDER *P = &C->Providers[I];
+    uint32_t State = 0;
+    size_t Start;
+    switch (P->Stat) {
+    case 1:
+      State = MBIM_PROVIDER_STATE_VISIBLE;
+      break;
+    case 2:
+      State = MBIM_PROVIDER_STATE_VISIBLE | MBIM_PROVIDER_STATE_REGISTERED;
+      break;
+    case 3:
+      State = MBIM_PROVIDER_STATE_VISIBLE | MBIM_PROVIDER_STATE_FORBIDDEN;
+      break;
+    default:
+      break;
+    }
+    if (Home[0] != '\0' && StrSame(Home, P->Id, sizeof(Home))) {
+      State |= MBIM_PROVIDER_STATE_HOME;
+    }
+    MwPad(W);
+    Start = W->Len;
+    BuildProvider(W, P->Id, State, P->Name);
+    MwSet32(W, Refs + I * 8U, (uint32_t)Start);
+    MwSet32(W, Refs + I * 8U + 4U, (uint32_t)(W->Len - Start));
+  }
+}
+
+static void BuildRegistration(MBIM_CORE *C, MW *W, uint32_t NwError) {
+  uint32_t State;
+  uint32_t Class;
+  size_t Id;
+  size_t Name;
+  const bool Manual = C->CopsMode == 1U || C->CopsMode == 4U;
+  RegistrationNow(C, &State, &Class);
+  if (NwError == 0 && State == MBIM_REGISTER_STATE_DENIED) {
+    NwError = RejectCauseNow(C);
+  }
+  MwU32(W, NwError);
+  MwU32(W, State);
+  MwU32(W, Manual ? MBIM_REGISTER_MODE_MANUAL
+                  : (C->CopsMode == 0U ? MBIM_REGISTER_MODE_AUTOMATIC
+                                       : MBIM_REGISTER_MODE_UNKNOWN));
+  MwU32(W, Class);
+  MwU32(W, MBIM_CELLULAR_CLASS_GSM);
+  Id = MwOl(W);
+  Name = MwOl(W);
+  (void)MwOl(W);
+  MwU32(W, MBIM_REGISTRATION_FLAG_PACKET_SERVICE_AUTOMATIC_ATTACH);
+  if (Registered(C)) {
+    MwOlString(W, Id, 0, C->ProviderId, MBIM_PROVIDER_ID_MAX_CHARS);
+    MwOlString(W, Name, 0, C->ProviderName, MBIM_PROVIDER_NAME_MAX_CHARS);
+  } else if (Manual) {
+    MwOlString(W, Id, 0, C->ManualProviderId, MBIM_PROVIDER_ID_MAX_CHARS);
+  }
+}
+
+static uint32_t PacketClassNow(const MBIM_CORE *C) {
+  uint32_t State;
+  uint32_t Class;
+  RegistrationNow(C, &State, &Class);
+  return PacketStateNow(C) == MBIM_PACKET_SERVICE_STATE_ATTACHED
+             ? Class
+             : MBIM_DATA_CLASS_NONE;
+}
+
+static void BuildPacketService(MBIM_CORE *C, MW *W, uint32_t NwError) {
+  const uint32_t Class = PacketClassNow(C);
+  const uint32_t Packet = PacketStateNow(C);
+  uint64_t Up;
+  uint64_t Down;
+  if (NwError == 0 && Packet != MBIM_PACKET_SERVICE_STATE_ATTACHED) {
+    NwError = C->Reg[REG_PS].RejectCause;
+  }
+  SpeedsForClass(Class, &Up, &Down);
+  MwU32(W, NwError);
+  MwU32(W, Packet);
+  MwU32(W, Class);
+  MwU64(W, Up);
+  MwU64(W, Down);
+}
+
+static void BuildSignal(MBIM_CORE *C, MW *W) {
+  uint32_t Rssi;
+  uint32_t Ber;
+  SignalNow(C, &Rssi, &Ber);
+  MwU32(W, Rssi);
+  MwU32(W, Ber);
+  MwU32(W, C->SignalInterval);
+  MwU32(W, C->RssiThreshold);
+  MwU32(W, C->ErrorRateThreshold);
+}
+
+static void BuildConnect(MBIM_CORE *C, MW *W, uint32_t SessionId) {
+  const MBIM_CORE_SESSION *S = &C->Sessions[SessionId];
+  uint32_t State = S->State;
+  if (State == MBIM_ACTIVATION_STATE_UNKNOWN) {
+    State = MBIM_ACTIVATION_STATE_DEACTIVATED;
+  }
+  MwU32(W, SessionId);
+  MwU32(W, State);
+  MwU32(W, MBIM_VOICE_CALL_STATE_NONE);
+  MwU32(W, State == MBIM_ACTIVATION_STATE_ACTIVATED ? S->Ip.IpType
+                                                    : S->Access.IpType);
+  MwBytes(W, S->Access.ContextType, 16);
+  MwU32(W, S->NwError);
+}
+
+static void BuildIpConfiguration(MBIM_CORE *C, MW *W, uint32_t SessionId) {
+  const MBIM_CORE_IP_INFO *Ip = &C->Sessions[SessionId].Ip;
+  uint32_t V4Flags = 0;
+  uint32_t V6Flags = 0;
+  uint32_t I;
+  MwU32(W, SessionId);
+  if (Ip->V4.Present) {
+    V4Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_ADDRESS |
+               MBIM_IP_CONFIGURATION_AVAILABLE_GATEWAY;
+  }
+  if (Ip->V4.DnsCount != 0) {
+    V4Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_DNS;
+  }
+  if (Ip->V4.Mtu != 0) {
+    V4Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_MTU;
+  }
+  if (Ip->V6.Present) {
+    V6Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_ADDRESS;
+  }
+  if (Ip->V6.DnsCount != 0) {
+    V6Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_DNS;
+  }
+  if (Ip->V6.Mtu != 0) {
+    V6Flags |= MBIM_IP_CONFIGURATION_AVAILABLE_MTU;
+  }
+  MwU32(W, V4Flags);
+  MwU32(W, V6Flags);
+  for (I = 0; I < 10U; I++) {
+    MwU32(W, 0);
+  }
+  MwU32(W, Ip->V4.Mtu);
+  MwU32(W, Ip->V6.Mtu);
+  if (Ip->V4.Present) {
+    MwSet32(W, 12, 1);
+    MwSet32(W, 16, (uint32_t)W->Len);
+    MwU32(W, Ip->V4.PrefixLength);
+    MwBytes(W, Ip->V4.Address, 4);
+    MwSet32(W, 28, (uint32_t)W->Len);
+    MwU32(W, 0);
+  }
+  if (Ip->V6.Present) {
+    MwSet32(W, 20, 1);
+    MwSet32(W, 24, (uint32_t)W->Len);
+    MwU32(W, Ip->V6.PrefixLength);
+    MwBytes(W, Ip->V6.Address, 16);
+  }
+  if (Ip->V4.DnsCount != 0) {
+    MwSet32(W, 36, Ip->V4.DnsCount);
+    MwSet32(W, 40, (uint32_t)W->Len);
+    for (I = 0; I < Ip->V4.DnsCount; I++) {
+      MwBytes(W, Ip->V4.Dns[I], 4);
+    }
+  }
+  if (Ip->V6.DnsCount != 0) {
+    MwSet32(W, 44, Ip->V6.DnsCount);
+    MwSet32(W, 48, (uint32_t)W->Len);
+    for (I = 0; I < Ip->V6.DnsCount; I++) {
+      MwBytes(W, Ip->V6.Dns[I], 16);
+    }
+  }
+}
+
+static void BuildAccess(MW *W, size_t Base, const MBIM_CORE_ACCESS *Access) {
+  const size_t Apn = MwOl(W);
+  const size_t User = MwOl(W);
+  const size_t Password = MwOl(W);
+  MwU32(W, MBIM_COMPRESSION_NONE);
+  MwU32(W, Access->Auth);
+  MwOlString(W, Apn, Base, Access->Apn, sizeof(Access->Apn) - 1U);
+  MwOlString(W, User, Base, Access->User, sizeof(Access->User) - 1U);
+  MwOlString(W, Password, Base, Access->Password,
+             sizeof(Access->Password) - 1U);
+}
+
+static void BuildAttachConfig(MBIM_CORE *C, MW *W) {
+  size_t Refs;
+  uint32_t I;
+  MwU32(W, MBIM_CORE_ATTACH_CONTEXTS);
+  Refs = W->Len;
+  for (I = 0; I < MBIM_CORE_ATTACH_CONTEXTS; I++) {
+    (void)MwOl(W);
+  }
+  for (I = 0; I < MBIM_CORE_ATTACH_CONTEXTS; I++) {
+    const size_t Start = W->Len;
+    MwU32(W, C->Attach[I].Access.IpType);
+    MwU32(W, I);
+    MwU32(W, C->Attach[I].Source);
+    BuildAccess(W, Start, &C->Attach[I].Access);
+    MwSet32(W, Refs + I * 8U, (uint32_t)Start);
+    MwSet32(W, Refs + I * 8U + 4U, (uint32_t)(W->Len - Start));
+  }
+}
+
+static void BuildAttachStatus(MBIM_CORE *C, MW *W) {
+  MwU32(W, PacketClassNow(C) == MBIM_DATA_CLASS_LTE
+               ? MBIM_LTE_ATTACH_STATE_ATTACHED
+               : MBIM_LTE_ATTACH_STATE_DETACHED);
+  MwU32(W, C->LteAccess.IpType);
+  BuildAccess(W, 0, &C->LteAccess);
+}
+
+static void BuildServiceElement(MW *W, size_t RefPos, const uint8_t *Uuid,
+                                const uint32_t *Cids, uint32_t Count,
+                                bool EventEntry) {
+  size_t Start;
+  uint32_t I;
+  MwPad(W);
+  Start = W->Len;
+  MwBytes(W, Uuid, 16);
+  if (!EventEntry) {
+    MwU32(W, 0);
+    MwU32(W, 0);
+  }
+  MwU32(W, Count);
+  for (I = 0; I < Count; I++) {
+    MwU32(W, Cids[I]);
+  }
+  MwSet32(W, RefPos, (uint32_t)Start);
+  MwSet32(W, RefPos + 4U, (uint32_t)(W->Len - Start));
+}
+
+static void BuildDeviceServices(MW *W) {
+  size_t Refs;
+  uint32_t I;
+  MwU32(W, MBIM_CORE_SERVICES);
+  MwU32(W, 0);
+  Refs = W->Len;
+  for (I = 0; I < MBIM_CORE_SERVICES; I++) {
+    (void)MwOl(W);
+  }
+  for (I = 0; I < MBIM_CORE_SERVICES; I++) {
+    BuildServiceElement(W, Refs + I * 8U, mServices[I].Uuid, mServices[I].Cids,
+                        mServices[I].Count, false);
+  }
+}
+
+static void BuildSubscribeList(MBIM_CORE *C, MW *W) {
+  uint32_t Cids[32];
+  uint32_t Count[MBIM_CORE_SERVICES];
+  uint32_t Service;
+  uint32_t Elements = 0;
+  size_t Refs;
+  for (Service = 0; Service < MBIM_CORE_SERVICES; Service++) {
+    Count[Service] = 0;
+    if (C->SubscribeAll || C->SubscribeServiceAll[Service] ||
+        C->SubscribeMask[Service] != 0) {
+      Elements++;
+    }
+  }
+  MwU32(W, Elements);
+  Refs = W->Len;
+  for (Service = 0; Service < Elements; Service++) {
+    (void)MwOl(W);
+  }
+  Elements = 0;
+  for (Service = 0; Service < MBIM_CORE_SERVICES; Service++) {
+    uint32_t Cid;
+    if (!(C->SubscribeAll || C->SubscribeServiceAll[Service] ||
+          C->SubscribeMask[Service] != 0)) {
+      continue;
+    }
+    if (!C->SubscribeAll && !C->SubscribeServiceAll[Service]) {
+      for (Cid = 0; Cid < 32U; Cid++) {
+        if ((C->SubscribeMask[Service] & (1U << Cid)) != 0) {
+          Cids[Count[Service]++] = Cid;
+        }
+      }
+    }
+    BuildServiceElement(W, Refs + Elements * 8U, mServices[Service].Uuid, Cids,
+                        Count[Service], true);
+    Elements++;
+  }
+}
+
+static uint32_t SmsStorageNow(const MBIM_CORE *C) {
+  return C->SmsReady && C->SmsStorageKnown ? MBIM_SMS_STORAGE_INITIALIZED
+                                           : MBIM_SMS_STORAGE_NOT_INITIALIZED;
+}
+
+static void BuildSmsConfiguration(MBIM_CORE *C, MW *W) {
+  size_t Sc;
+  MwU32(W, SmsStorageNow(C));
+  MwU32(W, MBIM_SMS_FORMAT_PDU);
+  MwU32(W, C->SmsStorageKnown ? C->SmsTotal : 0U);
+  MwU32(W, 0);
+  Sc = MwOl(W);
+  MwOlString(W, Sc, 0, C->Smsc, sizeof(C->Smsc) - 1U);
+}
+
+static void BuildSmsRead(MW *W, const MBIM_CORE_SMS_RECORD *Records,
+                         uint32_t Count) {
+  size_t Refs;
+  uint32_t I;
+  MwU32(W, MBIM_SMS_FORMAT_PDU);
+  MwU32(W, Count);
+  Refs = W->Len;
+  for (I = 0; I < Count; I++) {
+    (void)MwOl(W);
+  }
+  for (I = 0; I < Count; I++) {
+    size_t Start;
+    size_t Pdu;
+    MwPad(W);
+    Start = W->Len;
+    MwU32(W, Records[I].AtIndex == AT_INDEX_NONE ? MBIM_MESSAGE_INDEX_NONE
+                                                 : Records[I].AtIndex + 1U);
+    MwU32(W, Records[I].Status);
+    Pdu = MwOl(W);
+    MwOlBytes(W, Pdu, Start, Records[I].Pdu, Records[I].PduLength);
+    MwSet32(W, Refs + I * 8U, (uint32_t)Start);
+    MwSet32(W, Refs + I * 8U + 4U, (uint32_t)(W->Len - Start));
+  }
+}
+
+static void BuildSmsStatus(MW *W, uint32_t Flag, uint32_t Index) {
+  MwU32(W, Flag);
+  MwU32(W, Index);
+}
+
+static void TaskPush(MBIM_CORE *C, uint32_t AtId, uint32_t A, uint32_t B) {
+  MBIM_CORE_TASK *T;
+  if (C->TaskCount == MBIM_CORE_TASKS) {
+    C->Stats.FailedAtId = AtId;
+    C->Stats.FailedAtResult = AtResultAborted;
+    C->Stats.FailedAtError = AT_ENGINE_NO_ERROR_CODE;
+    return;
+  }
+  T = &C->Tasks[C->TaskCount++];
+  T->AtId = AtId;
+  T->Args[0] = A;
+  T->Args[1] = B;
+}
+
+static void ReleaseContexts(MBIM_CORE *C, MBIM_CORE_SESSION *S) {
+  while (S->AidCount != 0) {
+    TaskPush(C, MbimAtContextDeactivate, S->Aids[--S->AidCount], 0);
+  }
+}
+
+static MBIM_CORE_SESSION *SessionByAid(MBIM_CORE *C, uint32_t Aid) {
+  uint32_t I;
+  uint32_t J;
+  for (I = 0; I < C->Config.MaxSessions; I++) {
+    for (J = 0; J < C->Sessions[I].AidCount; J++) {
+      if (C->Sessions[I].Aids[J] == Aid) {
+        return &C->Sessions[I];
+      }
+    }
+  }
+  return NULL;
+}
+
+static MBIM_CORE_SESSION *SessionByInterface(MBIM_CORE *C, uint32_t Id) {
+  uint32_t I;
+  for (I = 0; I < C->Config.MaxSessions; I++) {
+    if (C->Sessions[I].State == MBIM_ACTIVATION_STATE_ACTIVATED &&
+        C->Sessions[I].InterfaceId == Id) {
+      return &C->Sessions[I];
+    }
+  }
+  return NULL;
+}
+
+static void IndicateSubscriber(MBIM_CORE *C) {
+  MW W;
+  uint32_t State = ReadyStateNow(C);
+  C->ReadyState = State;
+  InfoBegin(C, &W, true);
+  BuildSubscriber(C, &W, State);
+  SendIndication(C, SVC_BASIC, MBIM_CID_SUBSCRIBER_READY_STATUS, &W);
+  C->IndicatedReadyState = State;
+}
+
+static void IndicateConnect(MBIM_CORE *C, uint32_t SessionId) {
+  MW W;
+  InfoBegin(C, &W, true);
+  BuildConnect(C, &W, SessionId);
+  SendIndication(C, SVC_BASIC, MBIM_CID_CONNECT, &W);
+}
+
+static void IndicateIpConfiguration(MBIM_CORE *C, uint32_t SessionId) {
+  MW W;
+  InfoBegin(C, &W, true);
+  BuildIpConfiguration(C, &W, SessionId);
+  SendIndication(C, SVC_BASIC, MBIM_CID_IP_CONFIGURATION, &W);
+}
+
+static void IndicateRadio(MBIM_CORE *C) {
+  MW W;
+  InfoBegin(C, &W, true);
+  BuildRadio(C, &W, C->SwRadioOn);
+  SendIndication(C, SVC_BASIC, MBIM_CID_RADIO_STATE, &W);
+}
+
+static bool SignalMoved(uint32_t Now, uint32_t Last, uint32_t Threshold) {
+  if (Now == Last || Threshold == MBIM_SIGNAL_THRESHOLD_DISABLED) {
+    return false;
+  }
+  if (Now == MBIM_RSSI_UNKNOWN || Last == MBIM_RSSI_UNKNOWN) {
+    return true;
+  }
+  return (Now > Last ? Now - Last : Last - Now) >= Threshold;
+}
+
+static void SignalEvaluate(MBIM_CORE *C) {
+  const uint32_t Interval = C->SignalInterval != MBIM_SIGNAL_THRESHOLD_DISABLED
+                                ? C->SignalInterval
+                                : SIGNAL_INTERVAL_DEFAULT;
+  const uint64_t Due = C->LastSignalIndication + Interval * 1000ULL;
+  uint32_t Rssi;
+  uint32_t Ber;
+  MW W;
+  SignalNow(C, &Rssi, &Ber);
+  C->SignalAt = 0;
+  if (!C->SwRadioOn || !Registered(C)) {
+    C->IndicatedRssi = MBIM_RSSI_UNKNOWN;
+    C->IndicatedErrorRate = MBIM_ERROR_RATE_UNKNOWN;
+    return;
+  }
+  if (!SignalMoved(Rssi, C->IndicatedRssi, C->RssiThreshold) &&
+      !SignalMoved(Ber, C->IndicatedErrorRate, C->ErrorRateThreshold)) {
+    return;
+  }
+  if (C->LastSignalIndication != 0 && C->Now < Due) {
+    C->SignalAt = Due;
+    return;
+  }
+  InfoBegin(C, &W, true);
+  BuildSignal(C, &W);
+  SendIndication(C, SVC_BASIC, MBIM_CID_SIGNAL_STATE, &W);
+  C->IndicatedRssi = Rssi;
+  C->IndicatedErrorRate = Ber;
+  C->LastSignalIndication = C->Now;
+}
+
+static void AttachCondition(MBIM_CORE *C, uint32_t RegisterState) {
+  const uint32_t Previous = C->AttachRoaming;
+  if (RegisterState == MBIM_REGISTER_STATE_HOME) {
+    C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_HOME;
+  } else if (RegisterState == MBIM_REGISTER_STATE_ROAMING) {
+    C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_NON_PARTNER;
+  }
+  if (memcmp(&C->Attach[C->AttachRoaming].Access, &C->Attach[Previous].Access,
+             sizeof(MBIM_CORE_ACCESS)) != 0) {
+    C->Jobs |= JOB_ATTACH;
+  }
+}
+
+static void IndicateNetworkChanges(MBIM_CORE *C) {
+  uint32_t State;
+  uint32_t Class;
+  const uint32_t Packet = PacketStateNow(C);
+  const uint32_t PacketClass = PacketClassNow(C);
+  const bool Lte = PacketClass == MBIM_DATA_CLASS_LTE;
+  MW W;
+  RegistrationNow(C, &State, &Class);
+  AttachCondition(C, State);
+  if (State != C->IndicatedRegisterState ||
+      Class != C->IndicatedDataClass ||
+      !StrSame(C->ProviderId, C->IndicatedProviderId,
+               sizeof(C->ProviderId))) {
+    InfoBegin(C, &W, true);
+    BuildRegistration(C, &W, 0);
+    SendIndication(C, SVC_BASIC, MBIM_CID_REGISTER_STATE, &W);
+    C->IndicatedRegisterState = State;
+    C->IndicatedDataClass = Class;
+    StrSet(C->IndicatedProviderId, sizeof(C->IndicatedProviderId),
+           C->ProviderId, StrLen(C->ProviderId, sizeof(C->ProviderId)));
+  }
+  if (Packet != C->IndicatedPacketState ||
+      PacketClass != C->IndicatedPacketClass) {
+    InfoBegin(C, &W, true);
+    BuildPacketService(C, &W, 0);
+    SendIndication(C, SVC_BASIC, MBIM_CID_PACKET_SERVICE, &W);
+    C->IndicatedPacketState = Packet;
+    C->IndicatedPacketClass = PacketClass;
+  }
+  if (Lte != C->IndicatedLte || (Lte && C->LteChanged)) {
+    InfoBegin(C, &W, true);
+    BuildAttachStatus(C, &W);
+    SendIndication(C, SVC_EXTENSIONS, MBIM_CID_LTE_ATTACH_STATUS, &W);
+    C->IndicatedLte = Lte;
+    C->LteChanged = false;
+  }
+  SignalEvaluate(C);
+}
+
+static void SessionDown(MBIM_CORE *C, uint32_t SessionId, bool Indicate) {
+  MBIM_CORE_SESSION *S = &C->Sessions[SessionId];
+  bool WasUp = S->State == MBIM_ACTIVATION_STATE_ACTIVATED ||
+               S->State == MBIM_ACTIVATION_STATE_DEACTIVATING;
+  S->State = MBIM_ACTIVATION_STATE_DEACTIVATED;
+  S->AidCount = 0;
+  S->InterfaceId = INTERFACE_NONE;
+  memset(&S->Ip, 0, sizeof(S->Ip));
+  if (WasUp) {
+    if (C->Io.DataSessionChanged != NULL) {
+      C->Io.DataSessionChanged(C->Io.Context, SessionId, false, NULL);
+    }
+    if (Indicate) {
+      IndicateConnect(C, SessionId);
+    }
+  }
+}
+
+static void AllSessionsDown(MBIM_CORE *C) {
+  uint32_t I;
+  for (I = 0; I < C->Config.MaxSessions; I++) {
+    SessionDown(C, I, true);
+  }
+}
+
+static void ClearSimCache(MBIM_CORE *C) {
+  uint32_t I;
+  C->Imsi[0] = '\0';
+  C->Iccid[0] = '\0';
+  C->NumberCount = 0;
+  C->Pin1Known = false;
+  C->MncLength = 0;
+  C->Spn[0] = '\0';
+  for (I = 0; I < 4U; I++) {
+    C->Retries[I] = MBIM_PIN_ATTEMPTS_UNKNOWN;
+  }
+  C->Smsc[0] = '\0';
+  C->SmsReady = false;
+  C->SmsStorageKnown = false;
+  C->IndicatedSmsStorage = 0;
+  C->SmsRecordCount = 0;
+  C->SubscriberAt = 0;
+  C->SimBusyTries = 0;
+  C->AttachRoaming = MBIM_LTE_ATTACH_ROAMING_HOME;
+  memset(&C->LteAccess, 0, sizeof(C->LteAccess));
+}
+
+static void ConfirmSimRemoval(MBIM_CORE *C) {
+  C->SimGeneration++;
+  C->SimAbsent = true;
+  C->Cpin = CpinNotInserted;
+  ClearSimCache(C);
+  C->Jobs &= ~(JOB_REGISTRATION | JOB_SMS_SETUP | JOB_ATTACH);
+  memset(C->Reg, 0, sizeof(C->Reg));
+  C->ProviderId[0] = '\0';
+  C->ProviderName[0] = '\0';
+  C->AttachState = 0;
+  AllSessionsDown(C);
+  C->ReadyState = ReadyStateNow(C);
+  if (C->ReadyState != C->IndicatedReadyState) {
+    IndicateSubscriber(C);
+  }
+  IndicateNetworkChanges(C);
+}
+
+static bool OpUsesSim(uint32_t Routine) {
+  switch (Routine) {
+  case RtSubscriber:
+  case RtPinQuery:
+  case RtPinSet:
+  case RtPinList:
+  case RtHomeProvider:
+  case RtRegistration:
+  case RtRegisterSet:
+  case RtPacketQuery:
+  case RtPacketSet:
+  case RtConnect:
+  case RtDisconnect:
+  case RtAttach:
+  case RtAttachSet:
+  case RtSmsSetup:
+  case RtSmsConfigQuery:
+  case RtSmsConfigSet:
+  case RtSmsRead:
+  case RtSmsSend:
+  case RtSmsDelete:
+  case RtSmsStoreStatus:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool OpLostSim(const MBIM_CORE *C) {
+  return OpUsesSim(C->Op.Routine) && C->Op.SimGeneration != C->SimGeneration;
+}
+
+static void OpGoto(MBIM_CORE *C, uint32_t Step) {
+  C->Op.Step = Step;
+  C->Op.Result = AtResultOk;
+  C->Op.Error = AT_ENGINE_NO_ERROR_CODE;
+}
+
+static void OpStart(MBIM_CORE *C, uint32_t Routine,
+                    const MBIM_CORE_COMMAND *Cmd) {
+  memset(&C->Op, 0, sizeof(C->Op));
+  C->Op.Routine = Routine;
+  C->Op.SimGeneration = Cmd != NULL ? Cmd->SimGeneration : C->SimGeneration;
+  if (Cmd != NULL) {
+    C->Op.Command = *Cmd;
+    C->Op.HasCommand = true;
+  }
+  OpGoto(C, 0);
+}
+
+static void OpDone(MBIM_CORE *C) {
+  C->Op.Routine = RtNone;
+  C->Op.InFlight = false;
+  C->Op.HasCommand = false;
+}
+
+static void RecordFailure(MBIM_CORE *C) {
+  C->Stats.FailedAtId = C->Op.AtId;
+  C->Stats.FailedAtResult = C->Op.Result;
+  C->Stats.FailedAtError = C->Op.Error;
+}
+
+static void OpIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
+                    const AT_ARG *Args, size_t Count) {
+  const AT_ENTRY *E = &mAt[Id];
+  MBIM_CORE_OP *Op = &C->Op;
+  char Text[AT_ENGINE_MAX_COMMAND];
+  OpGoto(C, Next);
+  Op->AtId = Id;
+  Op->GotLine = false;
+  Op->Tag = (++C->AtSeq << 8) | Id;
+  if (Op->Routine == RtInit)
+    C->Stats.LastInitAtId = Id;
+  if (!AtFormat(Text, sizeof(Text), E->Format, Args, Count)) {
+    Op->Result = AtResultError;
+    RecordFailure(C);
+  } else if (AtEngineSubmit(&C->At, Text, E->Prefix, NULL, E->TimeoutMs,
+                            Op->Tag, C->Now) != AtSubmitOk) {
+    Op->Result = AtResultIoError;
+    RecordFailure(C);
+  } else {
+    Op->InFlight = true;
+  }
+}
+
+static bool OpOk(const MBIM_CORE *C) {
+  return C->Op.Result == AtResultOk || C->Op.Result == AtResultConnect;
+}
+
+static uint32_t OpStatus(const MBIM_CORE *C) {
+  return StatusFromAt(C->Op.Result, C->Op.Error);
+}
+
+static void OpRespond(MBIM_CORE *C, uint32_t Status, const MW *W) {
+  if (C->Op.HasCommand) {
+    SendDone(C, &C->Op.Command, Status, W);
+  }
+}
+
+static void OpRespondStatus(MBIM_CORE *C, uint32_t Status) {
+  OpRespond(C, Status, NULL);
+}
+
+static void ParseRegistration(MBIM_CORE *C, uint32_t Domain, const char *Body,
+                              size_t Len, bool Query) {
+  MBIM_CORE_REGISTRATION *R = &C->Reg[Domain];
+  const size_t Cause = Domain == REG_PS ? 7U : 6U;
+  FIELD F[MAX_FIELDS];
+  size_t K = AtFields(Body, Len, F, MAX_FIELDS);
+  size_t S = 0;
+  uint32_t V;
+  uint32_t Stat;
+  if (Query && K >= 2U && !F[1].Quoted && FieldU32(&F[1], &V)) {
+    S = 1;
+  }
+  if (!FieldU32(&F[S], &Stat)) {
+    return;
+  }
+  if (Domain == REG_PS && RegKind(R->Stat) <= 1U && RegKind(Stat) > 1U) {
+    memset(&C->LteAccess, 0, sizeof(C->LteAccess));
+  }
+  R->Stat = Stat;
+  if (K > S + 3U && FieldU32(&F[S + 3U], &V)) {
+    R->Act = V;
+  } else if (RegKind(Stat) > 1U) {
+    R->Act = 0;
+  }
+  R->RejectCause = 0;
+  if (RegKind(Stat) > 1U && K > S + Cause + 1U &&
+      FieldU32(&F[S + Cause], &V) && V == 0 &&
+      FieldU32(&F[S + Cause + 1U], &V)) {
+    R->RejectCause = V;
+  }
+  if (Domain == REG_PS && RegKind(Stat) > 1U && C->AttachState == 1U) {
+    C->AttachState = ATTACH_UNKNOWN;
+  }
+}
+
+static void ParseOperator(MBIM_CORE *C, const char *Body, size_t Len) {
+  FIELD F[MAX_FIELDS];
+  size_t K = AtFields(Body, Len, F, MAX_FIELDS);
+  uint32_t Mode;
+  uint32_t Format;
+  if (FieldU32(&F[0], &Mode)) {
+    C->CopsMode = Mode;
+  }
+  if (K < 3U || F[2].N == 0 || !FieldU32(&F[1], &Format)) {
+    C->ProviderId[0] = '\0';
+    C->ProviderName[0] = '\0';
+    return;
+  }
+  if (Format == 2U) {
+    if (AllDigits(F[2].P, F[2].N) && F[2].N <= 6U) {
+      StrSet(C->ProviderId, sizeof(C->ProviderId), F[2].P, F[2].N);
+    }
+  } else {
+    FieldCopyPrintable(&F[2], C->ProviderName, sizeof(C->ProviderName));
+  }
+}
+
+static void ParseProviderScan(MBIM_CORE *C, const char *Body, size_t Len) {
+  size_t I = 0;
+  while (I < Len && C->ProviderCount < MBIM_CORE_PROVIDERS) {
+    size_t Open;
+    size_t Close;
+    bool Quote = false;
+    FIELD F[6];
+    size_t K;
+    uint32_t Stat;
+    while (I < Len && Body[I] != '(') {
+      I++;
+    }
+    if (I >= Len) {
+      break;
+    }
+    Open = I;
+    Close = Open + 1U;
+    while (Close < Len && (Quote || Body[Close] != ')')) {
+      if (Body[Close] == '"') {
+        Quote = !Quote;
+      }
+      Close++;
+    }
+    if (Close >= Len) {
+      break;
+    }
+    K = AtFields(Body + Open + 1U, Close - Open - 1U, F, 6);
+    if (K >= 4U && F[1].Quoted && FieldU32(&F[0], &Stat) &&
+        AllDigits(F[3].P, F[3].N) && F[3].N <= 6U) {
+      uint32_t J;
+      bool Duplicate = false;
+      for (J = 0; J < C->ProviderCount; J++) {
+        if (StrLen(C->Providers[J].Id, 8) == F[3].N &&
+            memcmp(C->Providers[J].Id, F[3].P, F[3].N) == 0) {
+          if (Stat == 2U) {
+            C->Providers[J].Stat = 2U;
+          }
+          Duplicate = true;
+          break;
+        }
+      }
+      if (!Duplicate) {
+        MBIM_CORE_PROVIDER *P = &C->Providers[C->ProviderCount++];
+        memset(P, 0, sizeof(*P));
+        StrSet(P->Id, sizeof(P->Id), F[3].P, F[3].N);
+        FieldCopyPrintable(F[1].N != 0 ? &F[1] : &F[2], P->Name,
+                           sizeof(P->Name));
+        P->Stat = Stat;
+      }
+    }
+    I = Close + 1U;
+  }
+}
+
+static bool CrsmBytes(const char *Body, size_t Len, uint8_t *Out, size_t Cap,
+                      size_t *Count) {
+  FIELD F[4];
+  size_t K = AtFields(Body, Len, F, 4);
+  uint32_t Sw1;
+  size_t N;
+  if (K < 3U || !FieldU32(&F[0], &Sw1) || Sw1 < 0x90U || Sw1 > 0x92U) {
+    return false;
+  }
+  N = HexDecode(F[2].P, F[2].N, Out, Cap);
+  if (N == SIZE_MAX) {
+    return false;
+  }
+  *Count = N;
+  return true;
+}
+
+static void SetIccid(MBIM_CORE *C, const char *S, size_t N) {
+  char Out[24];
+  size_t O = 0;
+  size_t I;
+  for (I = 0; I < N && O + 1U < sizeof(Out); I++) {
+    if (HexValue(S[I]) >= 0) {
+      Out[O++] = S[I];
+    }
+  }
+  while (O != 0 && (Out[O - 1U] == 'F' || Out[O - 1U] == 'f')) {
+    O--;
+  }
+  if (O >= 10U && O <= MBIM_SIM_ICCID_MAX_CHARS) {
+    StrSet(C->Iccid, sizeof(C->Iccid), Out, O);
+  }
+}
+
+static void ParseSpn(MBIM_CORE *C, const uint8_t *B, size_t N) {
+  size_t O = 0;
+  size_t I;
+  if (N < 2U) {
+    return;
+  }
+  if (B[1] == 0x80U) {
+    for (I = 2; I + 1U < N && O + 1U < sizeof(C->Spn); I += 2) {
+      uint16_t U = (uint16_t)((B[I] << 8) | B[I + 1U]);
+      if (U == 0xFFFFU || U == 0) {
+        break;
+      }
+      C->Spn[O++] = U >= 0x20U && U < 0x7FU ? (char)U : '?';
+    }
+  } else {
+    for (I = 1; I < N && O + 1U < sizeof(C->Spn); I++) {
+      uint8_t G = B[I];
+      char Ch;
+      if (G == 0xFFU) {
+        break;
+      }
+      if ((G >= 0x41U && G <= 0x5AU) || (G >= 0x61U && G <= 0x7AU) ||
+          (G >= 0x25U && G <= 0x3FU) || G == 0x20U || G == 0x21U ||
+          G == 0x22U || G == 0x23U) {
+        Ch = (char)G;
+      } else if (G == 0x00U) {
+        Ch = '@';
+      } else if (G == 0x02U) {
+        Ch = '$';
+      } else if (G == 0x11U) {
+        Ch = '_';
+      } else {
+        Ch = '?';
+      }
+      C->Spn[O++] = Ch;
+    }
+  }
+  C->Spn[O] = '\0';
+}
+
+static void ParseNameServers(MBIM_CORE *C, const char *Body, size_t Len) {
+  FIELD F[MAX_FIELDS];
+  size_t K = AtFields(Body, Len, F, MAX_FIELDS);
+  uint32_t Aid;
+  size_t I;
+  if (!FieldU32(&F[0], &Aid) || Aid != C->Op.Aux) {
+    return;
+  }
+  for (I = 5; I < 7U && I < K; I++) {
+    uint8_t Addr[16];
+    uint32_t Prefix;
+    uint32_t Family = ParseAddress(F[I].P, F[I].N, Addr, &Prefix);
+    if (Family != 0) {
+      IpAddDns(&C->Op.Ip, Family, Addr);
+    }
+  }
+}
+
+static void ParsePdn(MBIM_CORE *C, const char *Body, size_t Len) {
+  MBIM_CORE_OP *Op = &C->Op;
+  FIELD F[MAX_FIELDS];
+  size_t K = AtFields(Body, Len, F, MAX_FIELDS);
+  uint32_t V;
+  uint32_t Mtu = 0;
+  size_t I;
+  if (K < 3U || !FieldU32(&F[0], &V) || V != Op->Aux) {
+    return;
+  }
+  if (FieldIs(&F[1], "err") || FieldIs(&F[1], "deact_info")) {
+    (void)FieldU32(&F[2], &Op->Cause);
+    return;
+  }
+  if (FieldIs(&F[1], "new") && K >= 6U && FieldU32(&F[3], &V)) {
+    (void)FieldU32(&F[4], &Mtu);
+    I = 6;
+  } else if (FieldIs(&F[1], "update") && K >= 4U && FieldU32(&F[2], &V)) {
+    I = 4;
+  } else {
+    return;
+  }
+  Op->InterfaceId = V;
+  for (; I < K; I++) {
+    uint8_t Addr[16];
+    uint32_t Prefix;
+    const uint32_t Family = ParseAddress(F[I].P, F[I].N, Addr, &Prefix);
+    if (Family != 0) {
+      IpSetAddress(&Op->Ip, Family, Addr, Prefix);
+      *(Family == 4U ? &Op->Ip.V4.Mtu : &Op->Ip.V6.Mtu) = Mtu;
+    }
+  }
+}
+
+static void ParseSmsLine(MBIM_CORE *C, const char *Line, size_t Len) {
+  MBIM_CORE_OP *Op = &C->Op;
+  if (Line[0] == '+') {
+    const char *Body;
+    size_t BodyLen;
+    FIELD F[4];
+    size_t K;
+    uint32_t A;
+    uint32_t B;
+    AtBody(Line, Len, &Body, &BodyLen);
+    K = AtFields(Body, BodyLen, F, 4);
+    Op->SmsHeaderPending = false;
+    if (LineIs(Line, Len, "+CMGL")) {
+      if (K >= 2U && FieldU32(&F[0], &A) && FieldU32(&F[1], &B)) {
+        Op->SmsHeaderIndex = A;
+        Op->SmsHeaderStatus = B;
+        Op->SmsHeaderPending = true;
+      }
+    } else if (LineIs(Line, Len, "+CMGR")) {
+      if (K >= 1U && FieldU32(&F[0], &B)) {
+        Op->SmsHeaderIndex = Op->Aux;
+        Op->SmsHeaderStatus = B;
+        Op->SmsHeaderPending = true;
+      }
+    }
+    return;
+  }
+  if (Op->SmsHeaderPending) {
+    Op->SmsHeaderPending = false;
+    if (C->SmsRecordCount >= MBIM_CORE_SMS_RECORDS) {
+      return;
+    }
+    {
+      MBIM_CORE_SMS_RECORD *R = &C->SmsRecords[C->SmsRecordCount];
+      size_t N = HexDecode(Line, Len, R->Pdu, sizeof(R->Pdu));
+      if (N == SIZE_MAX || N == 0) {
+        return;
+      }
+      R->AtIndex = Op->SmsHeaderIndex;
+      R->Status = Op->SmsHeaderStatus <= 3U ? Op->SmsHeaderStatus
+                                            : MBIM_SMS_STATUS_OLD;
+      R->PduLength = (uint32_t)N;
+      C->SmsRecordCount++;
+    }
+  }
+}
+
+static void ParseSignal(MBIM_CORE *C, const char *Body, size_t Len) {
+  FIELD F[MAX_FIELDS];
+  size_t K = AtFields(Body, Len, F, MAX_FIELDS);
+  uint32_t Act;
+  uint32_t Ber;
+  int32_t Power;
+  if (K < 8U || !FieldU32(&F[7], &Act)) {
+    return;
+  }
+  C->Rssi = VALUE_UNKNOWN;
+  C->ErrorRate = VALUE_UNKNOWN;
+  if (FieldI32(&F[(Act & 0xFCU) != 0 ? 3 : 2], &Power) && Power != 1) {
+    Power = (Power < 0 ? -((3 - Power) / 4) : Power / 4) + 113;
+    C->Rssi = Power <= 0 ? 0U : Power >= 62 ? 31U : (uint32_t)Power / 2U;
+  }
+  if ((Act & 0x3U) != 0 && FieldU32(&F[1], &Ber)) {
+    C->ErrorRate = Ber;
+  }
+}
+
+static size_t EventFields(const char *Body, size_t Len, const char *Event,
+                          FIELD *F, size_t Max) {
+  const size_t N = StrLen(Event, 32);
+  return Len > N && memcmp(Body, Event, N) == 0
+             ? AtFields(Body + N, Len - N, F, Max)
+             : 0;
+}
+
+static bool ParseActivated(MBIM_CORE *C, const char *Body, size_t Len) {
+  MBIM_CORE_SESSION *S = &C->Sessions[C->Op.Command.P.Connect.SessionId];
+  FIELD F[3];
+  const size_t K = EventFields(Body, Len, "ME PDN ACT ", F, 3);
+  size_t I;
+  for (I = 0; I < K; I += 2) {
+    uint32_t Aid;
+    if (FieldU32(&F[I], &Aid) && SessionByAid(C, Aid) == NULL &&
+        S->AidCount < MBIM_CORE_AIDS) {
+      S->Aids[S->AidCount++] = Aid;
+    }
+  }
+  return K != 0;
+}
+
+static void PacketEvent(MBIM_CORE *C, const char *Body, size_t Len);
+
+static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const char *Body;
+  size_t BodyLen;
+  FIELD F[MAX_FIELDS];
+  size_t K;
+  uint32_t V;
+  uint8_t Bytes[32];
+  size_t N;
+  AtBody(Line, Len, &Body, &BodyLen);
+  switch (Op->AtId) {
+  case MbimAtImei:
+    if (!Op->GotLine) {
+      CopyIdentity(C->Imei, sizeof(C->Imei), Line, Len);
+    }
+    break;
+  case MbimAtFirmware:
+    if (!Op->GotLine) {
+      CopyIdentity(C->Firmware, sizeof(C->Firmware), Line, Len);
+    }
+    break;
+  case MbimAtRadioQuery:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U && FieldU32(&F[0], &V)) {
+      C->SwRadioOn = V == 1U;
+    }
+    break;
+  case MbimAtPinQuery:
+    if (LineIs(Line, Len, "+CPIN")) {
+      C->Cpin = CpinFromText(Body, BodyLen);
+      if (C->Cpin == CpinNotInserted) {
+        ConfirmSimRemoval(C);
+      }
+    }
+    break;
+  case MbimAtPinRetries:
+    K = AtFields(Body, BodyLen, F, 4);
+    if (K >= 4U) {
+      uint32_t I;
+      for (I = 0; I < 4U; I++) {
+        if (FieldU32(&F[I], &V)) {
+          C->Retries[I] = V;
+        }
+      }
+    }
+    break;
+  case MbimAtFacilityQuery:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U && FieldU32(&F[0], &V)) {
+      C->Pin1Enabled = V == 1U;
+      C->Pin1Known = true;
+    }
+    break;
+  case MbimAtImsi:
+    if (!Op->GotLine) {
+      char Imsi[24];
+      CopyIdentity(Imsi, sizeof(Imsi), Line, Len);
+      N = StrLen(Imsi, sizeof(Imsi));
+      if (N >= 6U && N <= 15U && AllDigits(Imsi, N)) {
+        StrSet(C->Imsi, sizeof(C->Imsi), Imsi, N);
+      }
+    }
+    break;
+  case MbimAtIccid:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U) {
+      SetIccid(C, F[0].P, F[0].N);
+    }
+    break;
+  case MbimAtOwnNumbers:
+    K = AtFields(Body, BodyLen, F, 3);
+    if (K >= 2U && F[1].N != 0 && C->NumberCount < 2U) {
+      FieldCopyPrintable(&F[1], C->Numbers[C->NumberCount],
+                         sizeof(C->Numbers[0]));
+      C->NumberCount++;
+    }
+    break;
+  case MbimAtSimAd:
+    if (CrsmBytes(Body, BodyLen, Bytes, sizeof(Bytes), &N) && N >= 4U) {
+      V = Bytes[3] & 0x0FU;
+      if (V == 2U || V == 3U) {
+        C->MncLength = V;
+      }
+    }
+    break;
+  case MbimAtSimSpn:
+    if (CrsmBytes(Body, BodyLen, Bytes, sizeof(Bytes), &N)) {
+      ParseSpn(C, Bytes, N);
+    }
+    break;
+  case MbimAtCsQuery:
+    ParseRegistration(C, REG_CS, Body, BodyLen, true);
+    break;
+  case MbimAtPsQuery:
+    ParseRegistration(C, REG_PS, Body, BodyLen, true);
+    break;
+  case MbimAtCopsQuery:
+    ParseOperator(C, Body, BodyLen);
+    break;
+  case MbimAtCopsScan:
+    ParseProviderScan(C, Body, BodyLen);
+    break;
+  case MbimAtAttachQuery:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U && FieldU32(&F[0], &V)) {
+      C->AttachState = V != 0 ? 1U : 0U;
+    }
+    break;
+  case MbimAtSignal:
+    ParseSignal(C, Body, BodyLen);
+    break;
+  case MbimAtContextActivate:
+    if (!ParseActivated(C, Body, BodyLen)) {
+      PacketEvent(C, Body, BodyLen);
+    }
+    break;
+  case MbimAtContextDeactivate:
+    if (EventFields(Body, BodyLen, "ME PDN DEACT ", F, 1) == 0 ||
+        !FieldU32(&F[0], &V) || V != Op->Aux) {
+      PacketEvent(C, Body, BodyLen);
+    }
+    break;
+  case MbimAtInterfaceInfo:
+  case MbimAtContextCause:
+    ParsePdn(C, Body, BodyLen);
+    break;
+  case MbimAtContextRead:
+    ParseNameServers(C, Body, BodyLen);
+    break;
+  case MbimAtSmscQuery:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U) {
+      FieldCopyPrintable(&F[0], C->Smsc, sizeof(C->Smsc));
+    }
+    break;
+  case MbimAtSmsStorage:
+  case MbimAtSmsStorageSelect:
+    K = AtFields(Body, BodyLen, F, 3);
+    if (K >= 3U && FieldU32(&F[1], &V)) {
+      uint32_t Total;
+      if (FieldU32(&F[2], &Total)) {
+        C->SmsUsed = V;
+        C->SmsTotal = Total;
+        C->SmsStorageKnown = Total != 0;
+      }
+    } else if (K >= 2U && FieldU32(&F[0], &V)) {
+      uint32_t Total;
+      if (FieldU32(&F[1], &Total)) {
+        C->SmsUsed = V;
+        C->SmsTotal = Total;
+        C->SmsStorageKnown = Total != 0;
+      }
+    }
+    break;
+  case MbimAtSmsList:
+  case MbimAtSmsReadIndex:
+    ParseSmsLine(C, Line, Len);
+    break;
+  case MbimAtSmsSend:
+    K = AtFields(Body, BodyLen, F, 2);
+    if (K >= 1U && FieldU32(&F[0], &V)) {
+      Op->SmsReference = V;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+static bool CoreAtWrite(void *Context, const uint8_t *Data, size_t Length) {
+  MBIM_CORE *Core = Context;
+  return Core->Io.AtWrite != NULL &&
+         Core->Io.AtWrite(Core->Io.Context, Data, Length);
+}
+
+static void CoreAtLine(void *Context, uint32_t Tag, const char *Line,
+                       size_t Length) {
+  MBIM_CORE *C = Context;
+  MBIM_CORE_OP *Op = &C->Op;
+  if (!Op->InFlight || Tag != Op->Tag) {
+    return;
+  }
+  if (!OpLostSim(C)) {
+    ParseAtLine(C, Line, Length);
+    Op->GotLine = true;
+  } else if (LineIs(Line, Length, "+CGEV")) {
+    const char *Body;
+    size_t BodyLen;
+    AtBody(Line, Length, &Body, &BodyLen);
+    PacketEvent(C, Body, BodyLen);
+  }
+}
+
+static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
+                           uint32_t ErrorCode, uint32_t Flags) {
+  MBIM_CORE *C = Context;
+  MBIM_CORE_OP *Op = &C->Op;
+  (void)Flags;
+  if (!Op->InFlight || Tag != Op->Tag) {
+    return;
+  }
+  Op->InFlight = false;
+  Op->Result = Result;
+  Op->Error = ErrorCode;
+  if (Op->Routine == RtInit && Op->AtId == MbimAtImei &&
+      Result == AtResultOk && Op->GotLine && C->Imei[0])
+    C->Stats.InitFlags |= MbimInitDeviceIdRead;
+  if (Op->Routine == RtInit && Op->AtId == MbimAtFirmware && Result != AtResultAborted) {
+    C->Stats.InitFlags |= MbimInitFirmwareQueryDone;
+    if (Result == AtResultOk && Op->GotLine && C->Firmware[0])
+      C->Stats.InitFlags |= MbimInitFirmwareRead;
+  }
+  if (Result == AtResultTimeout) {
+    C->Stats.AtTimeouts++;
+  }
+  if (Result != AtResultOk && Result != AtResultConnect) {
+    RecordFailure(C);
+    if (OpUsesSim(Op->Routine) && !OpLostSim(C) &&
+        StatusFromAt(Result, ErrorCode) == MBIM_STATUS_SIM_NOT_INSERTED) {
+      ConfirmSimRemoval(C);
+    }
+  }
+}
+
+static void UrcNewMessage(MBIM_CORE *C, const char *Pdu, size_t PduLen) {
+  MBIM_CORE_SMS_RECORD Record;
+  size_t N;
+  MW W;
+  memset(&Record, 0, sizeof(Record));
+  N = HexDecode(Pdu, PduLen, Record.Pdu, sizeof(Record.Pdu));
+  if (N == SIZE_MAX || N == 0) {
+    return;
+  }
+  Record.AtIndex = AT_INDEX_NONE;
+  Record.Status = MBIM_SMS_STATUS_NEW;
+  Record.PduLength = (uint32_t)N;
+  InfoBegin(C, &W, true);
+  BuildSmsRead(&W, &Record, 1);
+  SendIndication(C, SVC_SMS, MBIM_CID_SMS_READ, &W);
+}
+
+static void PacketEvent(MBIM_CORE *C, const char *Body, size_t Len) {
+  static const struct {
+    const char *Event;
+    uint32_t Field;
+    uint32_t Mode;
+    bool Down;
+  } Events[] = {{"NW PDN ACT ", 0, 2, false},
+                {"NW PDN DEACT ", 0, 2, true},
+                {"ME PDN DEACT ", 0, 2, true},
+                {"NW ACT ", 1, 3, false},
+                {"NW DEACT ", 1, 2, true}};
+  FIELD F[2];
+  uint32_t Aid;
+  size_t I;
+  if (Len >= 9U && (memcmp(Body, "NW DETACH", 9) == 0 ||
+                    memcmp(Body, "ME DETACH", 9) == 0)) {
+    C->AttachState = 0;
+    C->Jobs |= JOB_REGISTRATION;
+    AllSessionsDown(C);
+    return;
+  }
+  for (I = 0; I < sizeof(Events) / sizeof(Events[0]); I++) {
+    if (EventFields(Body, Len, Events[I].Event, F, 2) > Events[I].Field &&
+        FieldU32(&F[Events[I].Field], &Aid)) {
+      if (Events[I].Down && SessionByAid(C, Aid) != NULL) {
+        TaskPush(C, MbimAtContextCause, Aid, 0);
+      }
+      TaskPush(C, MbimAtContextConfirm, Events[I].Mode, Aid);
+      return;
+    }
+  }
+}
+
+static void RangeExpect(MBIM_CORE *C, uint32_t Id, uint32_t Type,
+                        const char *Body, size_t Len) {
+  FIELD F[5];
+  const size_t At = (Type & 1U) != 0 ? 4U : 3U;
+  char Address[48];
+  uint32_t I;
+  if ((Type & 2U) == 0 || AtFields(Body, Len, F, 5) <= At) {
+    return;
+  }
+  FieldCopyPrintable(&F[At], Address, sizeof(Address));
+  if (StrLen(Address, sizeof(Address)) != 47U) {
+    return;
+  }
+  for (I = 0; I < 3U && C->Range[I].Id != 0 && C->Range[I].Id != Id; I++) {
+  }
+  C->Range[I].Id = Id;
+  C->Range[I].Told = false;
+  C->Range[I].Until = C->Now + 4000U;
+  StrSet(C->Range[I].Suffix, sizeof(C->Range[I].Suffix), Address + 24, 23);
+}
+
+static uint64_t RangePending(const MBIM_CORE *C) {
+  uint32_t I;
+  for (I = 0; I < 4U; I++) {
+    if (C->Range[I].Id >= 200U && !C->Range[I].Told &&
+        C->Now < C->Range[I].Until) {
+      return C->Range[I].Until;
+    }
+  }
+  return 0;
+}
+
+static void Pump(MBIM_CORE *C);
+
+void MbimCoreRange(MBIM_CORE *C, uint32_t Channel, const uint8_t *Prefix,
+                   uint64_t NowMs) {
+  static const char Digits[] = "0123456789ABCDEF";
+  uint32_t I;
+  uint32_t K;
+  for (I = 0; I < 4U; I++) {
+    if (C->Range[I].Id != 0 && C->Range[I].Id % 100U == Channel &&
+        !C->Range[I].Told) {
+      char *T = C->Range[I].Prefix;
+      for (K = 0; K < 8U; K++) {
+        *T++ = Digits[Prefix[K] >> 4];
+        *T++ = Digits[Prefix[K] & 15U];
+        *T++ = K < 7U ? ':' : '\0';
+      }
+      C->Range[I].Told = true;
+      C->Now = NowMs;
+      C->Op.WaitUntil = 0;
+      TaskPush(C, MbimAtRange, C->Range[I].Id, I);
+      Pump(C);
+      return;
+    }
+  }
+}
+
+static void InterfaceEvent(MBIM_CORE *C, const char *Body, size_t Len) {
+  FIELD F[3];
+  uint32_t Id;
+  uint32_t V;
+  if (AtFields(Body, Len, F, 3) < 3U || !FieldU32(&F[0], &Id) ||
+      !FieldU32(&F[2], &V)) {
+    return;
+  }
+  if (FieldIs(&F[1], "ifup")) {
+    C->Op.InterfaceUp = true;
+    RangeExpect(C, Id, V, Body, Len);
+    TaskPush(C, MbimAtInterfaceUp, Id, V);
+  } else if (FieldIs(&F[1], "ifdown")) {
+    TaskPush(C, MbimAtInterfaceDown, Id, 0);
+  } else if (FieldIs(&F[1], "mtu")) {
+    MBIM_CORE_SESSION *S = SessionByInterface(C, Id);
+    if (S != NULL) {
+      S->Ip.V4.Mtu = V;
+      S->Ip.V6.Mtu = V;
+      IndicateIpConfiguration(C, S->Ip.SessionId);
+    }
+  }
+}
+
+static void CoreAtUrc(void *Context, const char *Line, size_t Length,
+                      const char *Pdu, size_t PduLength) {
+  MBIM_CORE *C = Context;
+  const char *Body;
+  size_t BodyLen;
+  FIELD F[2];
+  uint32_t V;
+  MW W;
+  AtBody(Line, Length, &Body, &BodyLen);
+  if (LineIs(Line, Length, "+EREG") || LineIs(Line, Length, "+EGREG")) {
+    if (!C->SimAbsent) {
+      ParseRegistration(C, LineIs(Line, Length, "+EREG") ? REG_CS : REG_PS,
+                        Body, BodyLen, false);
+      C->Jobs |= JOB_REGISTRATION;
+    }
+  } else if (LineIs(Line, Length, "+CPIN") ||
+             LineIs(Line, Length, "+ESIMS")) {
+    if (Line[1] == 'C' && CpinFromText(Body, BodyLen) == CpinNotInserted) {
+      ConfirmSimRemoval(C);
+    }
+    C->SimBusyTries = 0;
+    C->Jobs |= JOB_SUBSCRIBER;
+  } else if (LineIs(Line, Length, "+ECSQ")) {
+    ParseSignal(C, Body, BodyLen);
+    if (C->InitDone) {
+      SignalEvaluate(C);
+    }
+  } else if (LineIs(Line, Length, "+CMTI")) {
+    if (!C->SimAbsent && AtFields(Body, BodyLen, F, 2) >= 2U &&
+        FieldU32(&F[1], &V)) {
+      InfoBegin(C, &W, true);
+      BuildSmsStatus(&W, MBIM_SMS_STATUS_FLAG_NEW_MESSAGE, V + 1U);
+      SendIndication(C, SVC_SMS, MBIM_CID_SMS_MESSAGE_STORE_STATUS, &W);
+    }
+  } else if (LineIs(Line, Length, "+CMT")) {
+    if (!C->SimAbsent && Pdu != NULL) {
+      UrcNewMessage(C, Pdu, PduLength);
+    }
+  } else if (LineIs(Line, Length, "+CGEV")) {
+    PacketEvent(C, Body, BodyLen);
+  } else if (LineIs(Line, Length, "+EIF")) {
+    InterfaceEvent(C, Body, BodyLen);
+  } else if (LineIs(Line, Length, "+EIMSPDN")) {
+    if (AtFields(Body, BodyLen, F, 1) >= 1U && FieldIs(&F[0], "notify")) {
+      TaskPush(C, MbimAtImsConfirm, 0, 0);
+    }
+  } else if (LineIs(Line, Length, "+EIAREG")) {
+    if (EventFields(Body, BodyLen, "ME ATTACH ", F, 2) == 2U) {
+      FieldCopyPrintable(&F[0], C->LteAccess.Apn, sizeof(C->LteAccess.Apn));
+      C->LteAccess.IpType =
+          FieldIs(&F[1], "IP")     ? MBIM_CONTEXT_IP_TYPE_IPV4
+          : FieldIs(&F[1], "IPV6") ? MBIM_CONTEXT_IP_TYPE_IPV6
+                                   : MBIM_CONTEXT_IP_TYPE_IPV4V6;
+      C->LteChanged = true;
+      C->Jobs |= JOB_REGISTRATION;
+    }
+  } else if (LineIs(Line, Length, "+EIND")) {
+    if (AtFields(Body, BodyLen, F, 1) >= 1U && FieldU32(&F[0], &V)) {
+      if (V == 128U) {
+        C->ModemReadyUrc = true;
+        C->Stats.InitFlags |= MbimInitReadyUrc;
+        C->InitAt = 0;
+      } else if (V == 1U) {
+        C->Jobs |= JOB_SMS_SETUP;
+      }
+    }
+  }
+  C->Op.WaitUntil = 0;
+}
+
+static void RunInit(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  switch (Op->Step) {
+  case 0:
+    OpIssue(C, 1, MbimAtSync, NULL, 0);
+    return;
+  case 1:
+    if (!OpOk(C)) {
+      if (++Op->Index < MBIM_CORE_SYNC_ATTEMPTS) {
+        OpIssue(C, 1, MbimAtSync, NULL, 0);
+        return;
+      }
+      C->Stats.InitFailures++;
+      C->ModemReadyUrc = false;
+      C->InitAt = C->Now + MBIM_CORE_MODEM_READY_WAIT_MS;
+      OpDone(C);
+      return;
+    }
+    Op->Index = 0;
+    OpGoto(C, 2);
+    return;
+  case 2:
+    if (Op->Index < INIT_SEQUENCE_COUNT) {
+      OpIssue(C, 2, mInitSequence[Op->Index++], NULL, 0);
+      return;
+    }
+    OpIssue(C, 3, C->DesiredRadioOn ? MbimAtRadioOn : MbimAtRadioOff, NULL,
+            0);
+    return;
+  case 3:
+    if (OpOk(C)) {
+      C->SwRadioOn = C->DesiredRadioOn;
+    }
+    OpIssue(C, 4, MbimAtRadioQuery, NULL, 0);
+    return;
+  default:
+    C->InitDone = true;
+    C->Stats.InitFlags |= MbimInitCompleted;
+    C->InitPending = false;
+    C->Jobs |= JOB_SUBSCRIBER | JOB_REGISTRATION | JOB_SIGNAL;
+    IndicateRadio(C);
+    OpDone(C);
+    return;
+  }
+}
+
+static void TaskIssue(MBIM_CORE *C, uint32_t Next) {
+  const MBIM_CORE_TASK Task = C->Tasks[0];
+  AT_ARG Args[3] = {{Task.Args[0], NULL}, {Task.Args[1], NULL}, {0, NULL}};
+  C->TaskCount--;
+  memmove(&C->Tasks[0], &C->Tasks[1], C->TaskCount * sizeof(C->Tasks[0]));
+  C->Op.Aux = Task.Args[0];
+  C->Op.Cause = 0;
+  if (Task.AtId == MbimAtRange) {
+    Args[1].S = C->Range[Task.Args[1]].Prefix;
+    Args[2].S = C->Range[Task.Args[1]].Suffix;
+  }
+  OpIssue(C, Next, Task.AtId, Args, 3);
+}
+
+static void TaskFinish(MBIM_CORE *C) {
+  MBIM_CORE_SESSION *S;
+  uint32_t I;
+  if (C->Op.AtId != MbimAtContextCause ||
+      (S = SessionByAid(C, C->Op.Aux)) == NULL) {
+    return;
+  }
+  for (I = 0; S->Aids[I] != C->Op.Aux; I++) {
+  }
+  S->Aids[I] = S->Aids[--S->AidCount];
+  ReleaseContexts(C, S);
+  S->NwError = NwErrorFromCause(C->Op.Cause);
+  SessionDown(C, (uint32_t)(S - C->Sessions), true);
+}
+
+static void RunTask(MBIM_CORE *C) {
+  if (C->Op.Step == 0) {
+    TaskIssue(C, 1);
+    return;
+  }
+  TaskFinish(C);
+  OpDone(C);
+}
+
+static void AttachDefaults(MBIM_CORE_ATTACH *Contexts) {
+  uint32_t I;
+  memset(Contexts, 0, MBIM_CORE_ATTACH_CONTEXTS * sizeof(Contexts[0]));
+  for (I = 0; I < MBIM_CORE_ATTACH_CONTEXTS; I++) {
+    Contexts[I].Source = MBIM_CONTEXT_SOURCE_MODEM;
+  }
+}
+
+static void FinishSubscriber(MBIM_CORE *C) {
+  uint32_t Previous = C->IndicatedReadyState;
+  uint32_t State;
+  uint32_t I;
+  MW W;
+  if (!OpLostSim(C) && C->Cpin != CpinNotInserted) {
+    C->SimAbsent = false;
+  }
+  C->SubscriberAt = 0;
+  if (C->Cpin != CpinBusy) {
+    C->SimBusyTries = 0;
+  } else if (++C->SimBusyTries < MBIM_CORE_SIM_BUSY_TRIES) {
+    C->SubscriberAt = C->Now + MBIM_CORE_SIM_BUSY_MS;
+  }
+  if (CpinLocked(C->Cpin)) {
+    for (I = 0; I < C->Config.MaxSessions; I++) {
+      ReleaseContexts(C, &C->Sessions[I]);
+    }
+    AllSessionsDown(C);
+  }
+  State = ReadyStateNow(C);
+  C->ReadyState = State;
+  if (C->Op.HasCommand) {
+    InfoBegin(C, &W, false);
+    BuildSubscriber(C, &W, State);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+    C->IndicatedReadyState = State;
+  } else if (State != Previous) {
+    IndicateSubscriber(C);
+  }
+  if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    if (!StrSame(C->Imsi, C->AttachImsi, sizeof(C->Imsi))) {
+      AttachDefaults(C->Attach);
+      memcpy(C->AttachImsi, C->Imsi, sizeof(C->Imsi));
+    }
+    if (Previous != State) {
+      C->Jobs |= JOB_ATTACH | JOB_SMS_SETUP | JOB_REGISTRATION;
+    } else if (!C->Op.HasCommand) {
+      C->Jobs |= JOB_ATTACH;
+    }
+  }
+  OpDone(C);
+}
+
+static void RunSubscriber(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  switch (Op->Step) {
+  case 0:
+    C->Cpin = CpinUnknown;
+    OpIssue(C, 1, MbimAtPinQuery, NULL, 0);
+    return;
+  case 1:
+    if (!OpOk(C)) {
+      C->Cpin = CpinFromError(Op->Result, Op->Error);
+    } else if (C->Cpin == CpinUnknown) {
+      C->Cpin = CpinError;
+    }
+    C->NumberCount = 0;
+    C->Imsi[0] = '\0';
+    C->Iccid[0] = '\0';
+    if (CpinSimUsable(C->Cpin)) {
+      OpIssue(C, 2, MbimAtImsi, NULL, 0);
+    } else if (CpinLocked(C->Cpin)) {
+      OpIssue(C, 4, MbimAtIccid, NULL, 0);
+    } else {
+      OpGoto(C, 4);
+    }
+    return;
+  case 2:
+    if (C->Imsi[0] == '\0') {
+      C->Cpin = OpOk(C) ? CpinError : CpinFromError(Op->Result, Op->Error);
+      OpGoto(C, 4);
+      return;
+    }
+    OpIssue(C, 3, MbimAtIccid, NULL, 0);
+    return;
+  case 3:
+    OpIssue(C, 4, MbimAtOwnNumbers, NULL, 0);
+    return;
+  default:
+    FinishSubscriber(C);
+    return;
+  }
+}
+
+static bool ReleaseSessions(MBIM_CORE *C) {
+  uint32_t I;
+  TaskFinish(C);
+  for (I = 0; I < C->Config.MaxSessions; I++) {
+    ReleaseContexts(C, &C->Sessions[I]);
+  }
+  AllSessionsDown(C);
+  if (C->TaskCount == 0) {
+    return false;
+  }
+  TaskIssue(C, C->Op.Step);
+  return true;
+}
+
+static void RunRadio(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const bool On = Set && Op->Command.P.Radio.State == MBIM_RADIO_ON;
+  MW W;
+  if (Op->Step == 0) {
+    if (!Set) {
+      OpIssue(C, 1, MbimAtRadioQuery, NULL, 0);
+    } else if (On || !ReleaseSessions(C)) {
+      OpIssue(C, 1, On ? MbimAtRadioOn : MbimAtRadioOff, NULL, 0);
+    }
+    return;
+  }
+  if (Set && OpOk(C)) {
+    C->SwRadioOn = On;
+    C->DesiredRadioOn = On;
+    C->Jobs |= JOB_REGISTRATION;
+  }
+  InfoBegin(C, &W, false);
+  BuildRadio(C, &W, C->SwRadioOn);
+  OpRespond(C, OpStatus(C), &W);
+  OpDone(C);
+}
+
+static uint32_t PinStatus(const MBIM_CORE *C) {
+  const uint32_t Status = OpStatus(C);
+  switch (Status) {
+  case MBIM_STATUS_SUCCESS:
+  case MBIM_STATUS_BAD_SIM:
+  case MBIM_STATUS_NO_DEVICE_SUPPORT:
+    return Status;
+  case MBIM_STATUS_BUSY:
+    return MBIM_STATUS_NOT_INITIALIZED;
+  default:
+    return MBIM_STATUS_FAILURE;
+  }
+}
+
+static void RunPinTail(MBIM_CORE *C, bool Query) {
+  MBIM_CORE_OP *Op = &C->Op;
+  MW W;
+  uint32_t I;
+  switch (Op->Step) {
+  case STEP_PIN_TAIL:
+    for (I = 0; I < 4U; I++) {
+      C->Retries[I] = MBIM_PIN_ATTEMPTS_UNKNOWN;
+    }
+    OpIssue(C, STEP_PIN_TAIL + 1U, MbimAtPinQuery, NULL, 0);
+    return;
+  case STEP_PIN_TAIL + 1U:
+    if (!OpOk(C)) {
+      C->Cpin = CpinFromError(Op->Result, Op->Error);
+      if (Query) {
+        OpRespondStatus(C, PinStatus(C));
+        OpDone(C);
+        return;
+      }
+    }
+    OpIssue(C, STEP_PIN_TAIL + 2U, MbimAtPinRetries, NULL, 0);
+    return;
+  default:
+    InfoBegin(C, &W, false);
+    BuildPinInfo(C, &W,
+                 !Query && Op->FinalStatus == MBIM_STATUS_FAILURE &&
+                     Op->Command.P.Pin.Operation != MBIM_PIN_OPERATION_ENTER);
+    OpRespond(C, Op->FinalStatus, &W);
+    if (ReadyStateNow(C) != C->IndicatedReadyState) {
+      C->Jobs |= JOB_SUBSCRIBER;
+    }
+    OpDone(C);
+    return;
+  }
+}
+
+static void RunPin(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const MBIM_CORE_COMMAND *Cmd = &Op->Command;
+  const uint32_t Operation = Cmd->P.Pin.Operation;
+  AT_ARG Args[2];
+  if (Op->Step >= STEP_PIN_TAIL) {
+    RunPinTail(C, !Set);
+    return;
+  }
+  memset(Args, 0, sizeof(Args));
+  Args[0].S = Cmd->P.Pin.Pin;
+  Args[1].S = Cmd->P.Pin.NewPin;
+  switch (Op->Step) {
+  case 0:
+    if (!Set) {
+      Op->FinalStatus = MBIM_STATUS_SUCCESS;
+      break;
+    }
+    if (Operation == MBIM_PIN_OPERATION_ENTER) {
+      OpIssue(C, 2,
+              Cmd->P.Pin.Type == MBIM_PIN_TYPE_PUK1 ? MbimAtPinUnblock
+                                                    : MbimAtPinEnter,
+              Args, 2);
+      return;
+    }
+    if (Cmd->P.Pin.Type != MBIM_PIN_TYPE_PIN1) {
+      OpRespondStatus(C, MBIM_STATUS_NO_DEVICE_SUPPORT);
+      OpDone(C);
+      return;
+    }
+    if (CpinLocked(C->Cpin)) {
+      Op->FinalStatus = MBIM_STATUS_PIN_REQUIRED;
+      break;
+    }
+    C->Pin1Known = false;
+    OpIssue(C, 1, MbimAtFacilityQuery, NULL, 0);
+    return;
+  case 1:
+    if (!C->Pin1Known) {
+      Op->FinalStatus = OpOk(C) ? MBIM_STATUS_FAILURE : PinStatus(C);
+      break;
+    }
+    if (Operation == MBIM_PIN_OPERATION_CHANGE) {
+      if (!C->Pin1Enabled) {
+        Op->FinalStatus = MBIM_STATUS_PIN_DISABLED;
+        break;
+      }
+      OpIssue(C, 2, MbimAtPinChange, Args, 2);
+      return;
+    }
+    if (C->Pin1Enabled == (Operation == MBIM_PIN_OPERATION_ENABLE)) {
+      Op->FinalStatus = MBIM_STATUS_SUCCESS;
+      break;
+    }
+    Args[0].U = Operation == MBIM_PIN_OPERATION_ENABLE ? 1U : 0U;
+    Args[1].S = Cmd->P.Pin.Pin;
+    OpIssue(C, 2, MbimAtFacilityLock, Args, 2);
+    return;
+  default:
+    Op->FinalStatus = PinStatus(C);
+    if (OpOk(C) && Operation == MBIM_PIN_OPERATION_ENTER) {
+      C->SimBusyTries = 0;
+      C->Jobs |= JOB_SUBSCRIBER;
+    }
+    break;
+  }
+  OpGoto(C, STEP_PIN_TAIL);
+}
+
+static void RunPinList(MBIM_CORE *C) {
+  const uint32_t Type = CpinPinType(C->Cpin);
+  MW W;
+  if (Type == MBIM_PIN_TYPE_PIN1 || Type == MBIM_PIN_TYPE_PUK1) {
+    C->Pin1Enabled = true;
+    C->Pin1Known = true;
+  } else if (C->Op.Step == 0) {
+    OpIssue(C, 1, MbimAtFacilityQuery, NULL, 0);
+    return;
+  } else if (!OpOk(C)) {
+    OpRespondStatus(C, OpStatus(C));
+    OpDone(C);
+    return;
+  }
+  InfoBegin(C, &W, false);
+  BuildPinList(C, &W);
+  OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  OpDone(C);
+}
+
+static void RunHomeProvider(MBIM_CORE *C) {
+  MW W;
+  switch (C->Op.Step) {
+  case 0:
+    if (C->Imsi[0] == '\0') {
+      OpIssue(C, 1, MbimAtImsi, NULL, 0);
+    } else {
+      OpGoto(C, 1);
+    }
+    return;
+  case 1:
+    if (C->Imsi[0] == '\0') {
+      OpRespondStatus(C, OpOk(C) ? MBIM_STATUS_READ_FAILURE : OpStatus(C));
+      OpDone(C);
+      return;
+    }
+    OpIssue(C, 2, MbimAtSimAd, NULL, 0);
+    return;
+  case 2:
+    C->Spn[0] = '\0';
+    OpIssue(C, 3, MbimAtSimSpn, NULL, 0);
+    return;
+  default:
+    InfoBegin(C, &W, false);
+    BuildHomeProvider(C, &W);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+    OpDone(C);
+    return;
+  }
+}
+
+static void RunVisibleProviders(MBIM_CORE *C) {
+  uint32_t I;
+  MW W;
+  if (C->Op.Step == 0) {
+    if (!C->SwRadioOn) {
+      OpRespondStatus(C, MBIM_STATUS_RADIO_POWER_OFF);
+      OpDone(C);
+      return;
+    }
+    for (I = 0; I < C->Config.MaxSessions; I++) {
+      if (C->Sessions[I].State == MBIM_ACTIVATION_STATE_ACTIVATED) {
+        OpRespondStatus(C, MBIM_STATUS_BUSY);
+        OpDone(C);
+        return;
+      }
+    }
+    C->ProviderCount = 0;
+    OpIssue(C, 1, MbimAtCopsScan, NULL, 0);
+    return;
+  }
+  if (!OpOk(C)) {
+    OpRespondStatus(C, OpStatus(C));
+  } else {
+    InfoBegin(C, &W, false);
+    BuildProviders(C, &W, true);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  }
+  OpDone(C);
+}
+
+static void RunRegistrationTail(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  MW W;
+  switch (Op->Step) {
+  case STEP_REG_TAIL:
+    OpIssue(C, STEP_REG_TAIL + 1U, MbimAtPsQuery, NULL, 0);
+    return;
+  case STEP_REG_TAIL + 1U:
+    OpIssue(C, STEP_REG_TAIL + 2U, MbimAtCsQuery, NULL, 0);
+    return;
+  case STEP_REG_TAIL + 2U:
+    if (!Registered(C)) {
+      C->ProviderId[0] = '\0';
+      C->ProviderName[0] = '\0';
+      OpIssue(C, STEP_REG_TAIL + 6U, MbimAtCopsQuery, NULL, 0);
+      return;
+    }
+    OpIssue(C, STEP_REG_TAIL + 3U, MbimAtCopsNumeric, NULL, 0);
+    return;
+  case STEP_REG_TAIL + 3U:
+    OpIssue(C, STEP_REG_TAIL + 4U, MbimAtCopsQuery, NULL, 0);
+    return;
+  case STEP_REG_TAIL + 4U:
+    OpIssue(C, STEP_REG_TAIL + 5U, MbimAtCopsLong, NULL, 0);
+    return;
+  case STEP_REG_TAIL + 5U:
+    OpIssue(C, STEP_REG_TAIL + 6U, MbimAtCopsQuery, NULL, 0);
+    return;
+  default:
+    if (Op->HasCommand) {
+      InfoBegin(C, &W, false);
+      BuildRegistration(C, &W, Op->Cause);
+      OpRespond(C, Op->FinalStatus, &W);
+    }
+    IndicateNetworkChanges(C);
+    OpDone(C);
+    return;
+  }
+}
+
+static void RunRegistration(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  AT_ARG Args[1];
+  MW W;
+  if (Op->Step >= STEP_REG_TAIL) {
+    RunRegistrationTail(C);
+    return;
+  }
+  if (!Set) {
+    Op->FinalStatus = MBIM_STATUS_SUCCESS;
+    OpGoto(C, STEP_REG_TAIL);
+    return;
+  }
+  if (Op->Step == 0) {
+    if (!C->SwRadioOn) {
+      InfoBegin(C, &W, false);
+      BuildRegistration(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_RADIO_POWER_OFF, &W);
+      OpDone(C);
+      return;
+    }
+    if (Op->Command.P.Register.Action == MBIM_REGISTER_ACTION_MANUAL) {
+      memset(Args, 0, sizeof(Args));
+      Args[0].S = Op->Command.P.Register.ProviderId;
+      StrSet(C->ManualProviderId, sizeof(C->ManualProviderId), Args[0].S,
+             StrLen(Args[0].S, sizeof(Op->Command.P.Register.ProviderId)));
+      OpIssue(C, 1, MbimAtCopsManual, Args, 1);
+    } else {
+      OpIssue(C, 1, MbimAtCopsAuto, NULL, 0);
+    }
+    return;
+  }
+  Op->FinalStatus = OpStatus(C);
+  Op->Cause = NwErrorFromAt(Op->Result, Op->Error);
+  OpGoto(C, STEP_REG_TAIL);
+}
+
+static void RunPacket(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const bool Attach =
+      Op->Command.P.Packet.Action == MBIM_PACKET_SERVICE_ACTION_ATTACH;
+  AT_ARG Args[1];
+  MW W;
+  switch (Op->Step) {
+  case 0:
+    if (!Set) {
+      Op->FinalStatus = MBIM_STATUS_SUCCESS;
+      OpGoto(C, STEP_PACKET_TAIL);
+      return;
+    }
+    if (!C->SwRadioOn) {
+      InfoBegin(C, &W, false);
+      BuildPacketService(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_RADIO_POWER_OFF, &W);
+      OpDone(C);
+      return;
+    }
+    if (!Attach && ReleaseSessions(C)) {
+      return;
+    }
+    memset(Args, 0, sizeof(Args));
+    Args[0].U = Attach ? 1U : 0U;
+    OpIssue(C, 1, MbimAtAttachSet, Args, 1);
+    return;
+  case 1:
+    Op->FinalStatus = OpStatus(C);
+    Op->Cause = NwErrorFromAt(Op->Result, Op->Error);
+    if (OpOk(C)) {
+      C->AttachState = Attach ? 1U : 0U;
+    }
+    OpGoto(C, STEP_PACKET_TAIL);
+    return;
+  case STEP_PACKET_TAIL:
+    OpIssue(C, STEP_PACKET_TAIL + 1U, MbimAtAttachQuery, NULL, 0);
+    return;
+  case STEP_PACKET_TAIL + 1U:
+    OpIssue(C, STEP_PACKET_TAIL + 2U, MbimAtPsQuery, NULL, 0);
+    return;
+  default:
+    InfoBegin(C, &W, false);
+    BuildPacketService(C, &W, Op->Cause);
+    OpRespond(C, Op->FinalStatus, &W);
+    C->IndicatedPacketState = PacketStateNow(C);
+    C->IndicatedPacketClass = PacketClassNow(C);
+    IndicateNetworkChanges(C);
+    OpDone(C);
+    return;
+  }
+}
+
+static void RunSignal(MBIM_CORE *C) {
+  MW W;
+  if (C->Op.Step == 0) {
+    OpIssue(C, 1, MbimAtSignal, NULL, 0);
+    return;
+  }
+  if (C->Op.HasCommand) {
+    InfoBegin(C, &W, false);
+    BuildSignal(C, &W);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+    SignalNow(C, &C->IndicatedRssi, &C->IndicatedErrorRate);
+  } else {
+    SignalEvaluate(C);
+  }
+  OpDone(C);
+}
+
+static const MBIM_CORE_ACCESS *SessionAccess(const MBIM_CORE *C, uint32_t Id) {
+  const MBIM_CORE_SESSION *S = &C->Sessions[Id];
+  return S->State == MBIM_ACTIVATION_STATE_ACTIVATED ||
+                 S->State == MBIM_ACTIVATION_STATE_ACTIVATING
+             ? &S->Access
+             : NULL;
+}
+
+static const MBIM_CORE_ACCESS *AttachAccess(const MBIM_CORE *C) {
+  const MBIM_CORE_ATTACH *Contexts =
+      C->Op.Routine == RtAttachSet ? C->Op.Command.P.Attach.Contexts
+                                   : C->Attach;
+  return &Contexts[C->AttachRoaming].Access;
+}
+
+static char Lower(char C) {
+  return C >= 'A' && C <= 'Z' ? (char)(C + ('a' - 'A')) : C;
+}
+
+static bool SameAccessPoint(const char *A, const char *B) {
+  while (*A != '\0' && Lower(*A) == Lower(*B)) {
+    A++;
+    B++;
+  }
+  return *A == *B;
+}
+
+static uint32_t AccessCount(const MBIM_CORE *C, const char *Apn,
+                            uint32_t Limit) {
+  uint32_t Count = 0;
+  uint32_t I;
+  for (I = 0; I < Limit; I++) {
+    const MBIM_CORE_ACCESS *Access = SessionAccess(C, I);
+    if (Access != NULL && SameAccessPoint(Access->Apn, Apn)) {
+      Count++;
+    }
+  }
+  return Count;
+}
+
+static const MBIM_CORE_ACCESS *AccessEntry(const MBIM_CORE *C, uint32_t Index) {
+  const MBIM_CORE_ACCESS *A;
+  if (Index < C->Config.MaxSessions) {
+    return SessionAccess(C, Index);
+  }
+  A = AttachAccess(C);
+  if ((A->Apn[0] == '\0' && A->User[0] == '\0' && A->Password[0] == '\0' &&
+       A->IpType == MBIM_CONTEXT_IP_TYPE_DEFAULT &&
+       A->Auth == MBIM_AUTH_PROTOCOL_NONE) ||
+      AccessCount(C, A->Apn, C->Config.MaxSessions) != 0) {
+    return NULL;
+  }
+  return A;
+}
+
+static const char *AccessType(const uint8_t *ContextType) {
+  static const uint8_t Mms[16] = MBIM_CONTEXT_TYPE_MMS_BYTES;
+  static const uint8_t Ims[16] = MBIM_CONTEXT_TYPE_IMS_BYTES;
+  return UuidEqual(ContextType, Mms)   ? "mms"
+         : UuidEqual(ContextType, Ims) ? "ims"
+                                       : "default";
+}
+
+static const char *AccessList(const uint8_t *ContextType) {
+  const char *Type = AccessType(ContextType);
+  return Type[0] == 'd' ? "default,supl,dun" : Type;
+}
+
+static void AccessIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
+                        uint32_t Index) {
+  const MBIM_CORE_ACCESS *Access = AccessEntry(C, Index);
+  const uint32_t Number = 1U + 100U * AccessCount(C, Access->Apn, Index);
+  AT_ARG Args[5];
+  memset(Args, 0, sizeof(Args));
+  Args[0].S = Access->Apn;
+  if (Id == MbimAtAccessName) {
+    Args[1].U = Number;
+    Args[2].S = Access->User;
+    Args[3].S = Access->Password;
+  } else if (Id == MbimAtAccessParameters) {
+    Args[1].U = Number + 1U;
+    Args[2].S = AccessList(Access->ContextType);
+    Args[3].S = Access->IpType == MBIM_CONTEXT_IP_TYPE_IPV4   ? "IP"
+                : Access->IpType == MBIM_CONTEXT_IP_TYPE_IPV6 ? "IPV6"
+                                                              : "IPV4V6";
+    Args[4].U = Access->Auth;
+  } else {
+    Args[1].S = AccessType(Access->ContextType);
+    if (Args[1].S[0] == 'd') {
+      Args[1].S = "supl";
+    }
+    Args[2].U = Number - 1U;
+  }
+  OpIssue(C, Next, Id, Args, 5);
+}
+
+static bool RunAccess(MBIM_CORE *C, uint32_t Next) {
+  MBIM_CORE_OP *Op = &C->Op;
+  AT_ARG Args[1];
+  if (!OpOk(C)) {
+    return false;
+  }
+  memset(Args, 0, sizeof(Args));
+  switch (Op->Step) {
+  case STEP_ACCESS:
+    Op->Index = 0;
+    Op->AccessLocked = true;
+    Args[0].U = 1;
+    OpIssue(C, STEP_ACCESS + 1U, MbimAtAccessLock, Args, 1);
+    break;
+  case STEP_ACCESS + 1U:
+    OpIssue(C, STEP_ACCESS + 2U, MbimAtAccessClear, NULL, 0);
+    break;
+  case STEP_ACCESS + 2U:
+    while (Op->Index <= C->Config.MaxSessions &&
+           AccessEntry(C, Op->Index) == NULL) {
+      Op->Index++;
+    }
+    if (Op->Index <= C->Config.MaxSessions) {
+      AccessIssue(C, STEP_ACCESS + 3U, MbimAtAccessName, Op->Index);
+    } else {
+      OpIssue(C, STEP_ACCESS + 5U, MbimAtImsName, NULL, 0);
+    }
+    break;
+  case STEP_ACCESS + 5U:
+    OpIssue(C, STEP_ACCESS + 6U, MbimAtImsParameters, NULL, 0);
+    break;
+  case STEP_ACCESS + 6U:
+    OpIssue(C, STEP_ACCESS + 4U, MbimAtAccessLock, Args, 1);
+    break;
+  case STEP_ACCESS + 3U:
+    if (AccessEntry(C, Op->Index) != NULL) {
+      AccessIssue(C, STEP_ACCESS + 2U, MbimAtAccessParameters, Op->Index);
+    } else {
+      OpGoto(C, STEP_ACCESS + 2U);
+    }
+    Op->Index++;
+    break;
+  default:
+    Op->AccessLocked = false;
+    OpIssue(C, Next, MbimAtMobileData, NULL, 0);
+    break;
+  }
+  return true;
+}
+
+enum { AttachStart = 0, AttachListed, AttachAnswered };
+
+static void RunAttach(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  MW W;
+  if (Op->Step == AttachStart) {
+    OpGoto(C, STEP_ACCESS);
+    return;
+  }
+  if (Op->Step >= STEP_ACCESS && RunAccess(C, AttachListed)) {
+    return;
+  }
+  C->Stats.AttachAccess = OpOk(C) ? 1U : 0U;
+  if (!OpOk(C)) {
+    if (Op->AccessLocked) {
+      TaskPush(C, MbimAtAccessLock, 0, 0);
+    }
+    if (Set) {
+      C->Jobs |= JOB_ATTACH;
+    }
+    OpRespondStatus(C, MBIM_STATUS_WRITE_FAILURE);
+  } else if (Set) {
+    memcpy(C->Attach, Op->Command.P.Attach.Contexts, sizeof(C->Attach));
+    InfoBegin(C, &W, false);
+    BuildAttachConfig(C, &W);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  }
+  OpDone(C);
+}
+
+static void ConnectRespond(MBIM_CORE *C, uint32_t Status) {
+  MW W;
+  InfoBegin(C, &W, false);
+  BuildConnect(C, &W, C->Op.Command.P.Connect.SessionId);
+  OpRespond(C, Status, &W);
+  OpDone(C);
+}
+
+static uint32_t ConnectStatus(uint32_t NwError, uint32_t Status) {
+  switch (NwError) {
+  case 27:
+  case 43:
+    return MBIM_STATUS_INVALID_ACCESS_STRING;
+  case 29:
+  case 30:
+  case 31:
+    return MBIM_STATUS_INVALID_USER_NAME_PWD;
+  case 33:
+    return MBIM_STATUS_SERVICE_NOT_ACTIVATED;
+  default:
+    return Status;
+  }
+}
+
+static void ConnectAbort(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const uint32_t Session = Op->Command.P.Connect.SessionId;
+  MBIM_CORE_SESSION *S = &C->Sessions[Session];
+  const uint32_t Status = OpOk(C) ? MBIM_STATUS_FAILURE : OpStatus(C);
+  C->Stats.ConnectAtId = Op->AtId;
+  C->Stats.ConnectResult = Op->Result;
+  C->Stats.ConnectError = Op->Error;
+  C->Stats.ConnectCause = Op->Cause;
+  if (S->State == MBIM_ACTIVATION_STATE_ACTIVATING) {
+    S->NwError = Op->Cause != 0 ? NwErrorFromCause(Op->Cause)
+                                : NwErrorFromAt(Op->Result, Op->Error);
+  }
+  if (Op->AccessLocked) {
+    TaskPush(C, MbimAtAccessLock, 0, 0);
+  }
+  ReleaseContexts(C, S);
+  SessionDown(C, Session, false);
+  ConnectRespond(C, ConnectStatus(S->NwError, Status));
+}
+
+enum {
+  ConnectStart = 0,
+  ConnectListed,
+  ConnectActivated,
+  ConnectWait,
+  ConnectTask,
+  ConnectInterface,
+  ConnectServers
+};
+
+static void RunConnect(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const uint32_t Session = Op->Command.P.Connect.SessionId;
+  MBIM_CORE_SESSION *S = &C->Sessions[Session];
+  AT_ARG Args[1];
+  memset(Args, 0, sizeof(Args));
+  if (Op->Step != ConnectStart &&
+      S->State != MBIM_ACTIVATION_STATE_ACTIVATING) {
+    ConnectAbort(C);
+    return;
+  }
+  if (Op->Step >= STEP_ACCESS) {
+    if (!RunAccess(C, ConnectListed)) {
+      ConnectAbort(C);
+    }
+    return;
+  }
+  switch (Op->Step) {
+  case ConnectStart:
+    if (S->State == MBIM_ACTIVATION_STATE_ACTIVATED) {
+      ConnectRespond(C, MBIM_STATUS_SUCCESS);
+      return;
+    }
+    S->Access = Op->Command.P.Connect.Access;
+    S->NwError = 0;
+    if (!C->SwRadioOn) {
+      S->State = MBIM_ACTIVATION_STATE_DEACTIVATED;
+      ConnectRespond(C, MBIM_STATUS_RADIO_POWER_OFF);
+      return;
+    }
+    S->State = MBIM_ACTIVATION_STATE_ACTIVATING;
+    OpGoto(C, STEP_ACCESS);
+    return;
+  case ConnectListed:
+    AccessIssue(C, ConnectActivated, MbimAtContextActivate, Session);
+    return;
+  case ConnectActivated:
+    if (!OpOk(C) || S->AidCount == 0) {
+      ConnectAbort(C);
+      return;
+    }
+    Op->Index = 0;
+    Op->Deadline = C->Now + MBIM_CORE_INTERFACE_WAIT_MS;
+    OpGoto(C, ConnectWait);
+    return;
+  case ConnectTask:
+    TaskFinish(C);
+    OpGoto(C, ConnectWait);
+    return;
+  case ConnectWait:
+    if (C->TaskCount != 0) {
+      TaskIssue(C, ConnectTask);
+      return;
+    }
+    if (!Op->InterfaceUp && C->Now < Op->Deadline) {
+      Op->WaitUntil = Op->Deadline;
+      return;
+    }
+    {
+      const uint64_t Until = RangePending(C);
+      if (Until != 0) {
+        Op->WaitUntil = Until;
+        return;
+      }
+    }
+    Args[0].U = S->Aids[Op->Index++];
+    Op->Aux = Args[0].U;
+    Op->Cause = 0;
+    OpIssue(C, ConnectInterface, MbimAtInterfaceInfo, Args, 1);
+    return;
+  case ConnectInterface:
+    if (Op->Index < S->AidCount) {
+      OpGoto(C, ConnectWait);
+      return;
+    }
+    if (!Op->Ip.V4.Present && !Op->Ip.V6.Present) {
+      ConnectAbort(C);
+      return;
+    }
+    Op->Index = 0;
+    OpGoto(C, ConnectServers);
+    return;
+  default:
+    if (Op->Index < S->AidCount) {
+      Args[0].U = S->Aids[Op->Index++];
+      Op->Aux = Args[0].U;
+      OpIssue(C, ConnectServers, MbimAtContextRead, Args, 1);
+      return;
+    }
+    if (Op->Ip.V4.Mtu == 0) {
+      Op->Ip.V4.Mtu = C->Config.DefaultMtu;
+    }
+    if (Op->Ip.V6.Mtu == 0) {
+      Op->Ip.V6.Mtu = C->Config.DefaultMtu;
+    }
+    S->InterfaceId = Op->InterfaceId;
+    S->Ip = Op->Ip;
+    S->Ip.SessionId = Session;
+    S->Ip.Interface = Op->InterfaceId % 100U;
+    S->Ip.IpType = !Op->Ip.V6.Present   ? MBIM_CONTEXT_IP_TYPE_IPV4
+                   : !Op->Ip.V4.Present ? MBIM_CONTEXT_IP_TYPE_IPV6
+                                        : MBIM_CONTEXT_IP_TYPE_IPV4V6;
+    S->State = MBIM_ACTIVATION_STATE_ACTIVATED;
+    if (C->Io.DataSessionChanged != NULL) {
+      C->Io.DataSessionChanged(C->Io.Context, Session, true, &S->Ip);
+    }
+    ConnectRespond(C, MBIM_STATUS_SUCCESS);
+    return;
+  }
+}
+
+static void RunDisconnect(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  const uint32_t Session = Op->Command.P.Connect.SessionId;
+  MBIM_CORE_SESSION *S = &C->Sessions[Session];
+  AT_ARG Args[1];
+  if (Op->Step == 0) {
+    if (S->State != MBIM_ACTIVATION_STATE_ACTIVATED) {
+      S->State = MBIM_ACTIVATION_STATE_DEACTIVATED;
+      ConnectRespond(C, MBIM_STATUS_CONTEXT_NOT_ACTIVATED);
+      return;
+    }
+    S->State = MBIM_ACTIVATION_STATE_DEACTIVATING;
+    S->NwError = 0;
+  } else if (!OpOk(C) && Op->Result != AtResultError &&
+             Op->Result != AtResultCmeError) {
+    S->State = MBIM_ACTIVATION_STATE_ACTIVATED;
+    ConnectRespond(C, OpStatus(C));
+    return;
+  }
+  if (Op->Index < S->AidCount) {
+    memset(Args, 0, sizeof(Args));
+    Args[0].U = S->Aids[Op->Index++];
+    Op->Aux = Args[0].U;
+    OpIssue(C, 1, MbimAtContextDeactivate, Args, 1);
+    return;
+  }
+  SessionDown(C, Session, false);
+  ConnectRespond(C, MBIM_STATUS_SUCCESS);
+}
+
+static void RunSmsSetup(MBIM_CORE *C) {
+  static const uint32_t Commands[] = {MbimAtSmsPduMode, MbimAtSmsIndications,
+                                      MbimAtSmsStorageSelect};
+  if (!OpOk(C)) {
+    OpDone(C);
+  } else if (C->Op.Step < sizeof(Commands) / sizeof(Commands[0])) {
+    OpIssue(C, C->Op.Step + 1U, Commands[C->Op.Step], NULL, 0);
+  } else {
+    C->SmsReady = true;
+    C->Op.Routine = RtSmsConfigQuery;
+    OpGoto(C, STEP_SMS_CONFIG_TAIL);
+  }
+}
+
+static void RunSmsConfig(MBIM_CORE *C, bool Set) {
+  MBIM_CORE_OP *Op = &C->Op;
+  AT_ARG Args[2];
+  MW W;
+  switch (Op->Step) {
+  case 0:
+    if (!Set) {
+      Op->FinalStatus = MBIM_STATUS_SUCCESS;
+      OpGoto(C, STEP_SMS_CONFIG_TAIL);
+      return;
+    }
+    memset(Args, 0, sizeof(Args));
+    Args[0].S = Op->Command.P.Smsc.Address;
+    Args[1].U = Op->Command.P.Smsc.Type;
+    OpIssue(C, 1, MbimAtSmscSet, Args, 2);
+    return;
+  case 1:
+    Op->FinalStatus = OpStatus(C);
+    OpGoto(C, STEP_SMS_CONFIG_TAIL);
+    return;
+  case STEP_SMS_CONFIG_TAIL:
+    C->SmsStorageKnown = false;
+    OpIssue(C, STEP_SMS_CONFIG_TAIL + 1U, MbimAtSmsStorage, NULL, 0);
+    return;
+  case STEP_SMS_CONFIG_TAIL + 1U:
+    if (!OpOk(C)) {
+      C->SmsStorageKnown = false;
+    }
+    OpIssue(C, STEP_SMS_CONFIG_TAIL + 2U, MbimAtSmscQuery, NULL, 0);
+    return;
+  default: {
+    const uint32_t Storage = SmsStorageNow(C);
+    if (Op->HasCommand) {
+      InfoBegin(C, &W, false);
+      BuildSmsConfiguration(C, &W);
+      OpRespond(C, Op->FinalStatus, &W);
+    } else if (Storage != C->IndicatedSmsStorage) {
+      InfoBegin(C, &W, true);
+      BuildSmsConfiguration(C, &W);
+      SendIndication(C, SVC_SMS, MBIM_CID_SMS_CONFIGURATION, &W);
+    }
+    C->IndicatedSmsStorage = Storage;
+    OpDone(C);
+    return;
+  }
+  }
+}
+
+static uint32_t SmsListStat(uint32_t Flag) {
+  switch (Flag) {
+  case MBIM_SMS_FLAG_NEW:
+    return 0;
+  case MBIM_SMS_FLAG_OLD:
+    return 1;
+  case MBIM_SMS_FLAG_DRAFT:
+    return 2;
+  case MBIM_SMS_FLAG_SENT:
+    return 3;
+  default:
+    return 4;
+  }
+}
+
+static void SmsRecordsReset(MBIM_CORE *C) {
+  C->SmsRecordCount = 0;
+  C->Op.SmsHeaderPending = false;
+}
+
+static void RunSmsRead(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  AT_ARG Args[1];
+  MW W;
+  if (Op->Step == 0) {
+    SmsRecordsReset(C);
+    memset(Args, 0, sizeof(Args));
+    if (Op->Command.P.Sms.Flag == MBIM_SMS_FLAG_INDEX) {
+      Op->Aux = Op->Command.P.Sms.Index - 1U;
+      Args[0].U = Op->Aux;
+      OpIssue(C, 1, MbimAtSmsReadIndex, Args, 1);
+    } else {
+      Args[0].U = SmsListStat(Op->Command.P.Sms.Flag);
+      OpIssue(C, 1, MbimAtSmsList, Args, 1);
+    }
+    return;
+  }
+  if (!OpOk(C)) {
+    OpRespondStatus(C, OpStatus(C));
+  } else if (Op->Command.P.Sms.Flag == MBIM_SMS_FLAG_INDEX &&
+             C->SmsRecordCount == 0) {
+    OpRespondStatus(C, MBIM_STATUS_INVALID_MEMORY_INDEX);
+  } else {
+    InfoBegin(C, &W, false);
+    BuildSmsRead(&W, C->SmsRecords, C->SmsRecordCount);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  }
+  OpDone(C);
+}
+
+static void RunSmsSend(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  AT_ARG Args[2];
+  MW W;
+  if (Op->Step == 0) {
+    memset(Args, 0, sizeof(Args));
+    Args[0].U = Op->Command.P.SmsSend.TpduLength;
+    Args[1].S = Op->Command.P.SmsSend.Hex;
+    Op->SmsReference = 0;
+    OpIssue(C, 1, MbimAtSmsSend, Args, 2);
+    return;
+  }
+  if (!OpOk(C)) {
+    OpRespondStatus(C, OpStatus(C));
+  } else {
+    InfoBegin(C, &W, false);
+    MwU32(&W, Op->SmsReference);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  }
+  OpDone(C);
+}
+
+static void RunSmsDelete(MBIM_CORE *C) {
+  MBIM_CORE_OP *Op = &C->Op;
+  uint32_t Flag = Op->Command.P.Sms.Flag;
+  AT_ARG Args[1];
+  memset(Args, 0, sizeof(Args));
+  switch (Op->Step) {
+  case 0:
+    if (Flag == MBIM_SMS_FLAG_INDEX) {
+      Args[0].U = Op->Command.P.Sms.Index - 1U;
+      OpIssue(C, 9, MbimAtSmsDeleteIndex, Args, 1);
+    } else if (Flag == MBIM_SMS_FLAG_ALL || Flag == MBIM_SMS_FLAG_OLD) {
+      Args[0].U = Flag == MBIM_SMS_FLAG_ALL ? 4U : 1U;
+      OpIssue(C, 9, MbimAtSmsDeleteFlag, Args, 1);
+    } else {
+      SmsRecordsReset(C);
+      Args[0].U = SmsListStat(Flag);
+      OpIssue(C, 1, MbimAtSmsList, Args, 1);
+    }
+    return;
+  case 1:
+    if (!OpOk(C)) {
+      OpRespondStatus(C, OpStatus(C));
+      OpDone(C);
+      return;
+    }
+    Op->Index = 0;
+    OpGoto(C, 2);
+    return;
+  case 2:
+    if (Op->Index < C->SmsRecordCount) {
+      Args[0].U = C->SmsRecords[Op->Index].AtIndex;
+      OpIssue(C, 3, MbimAtSmsDeleteIndex, Args, 1);
+    } else {
+      OpRespondStatus(C, MBIM_STATUS_SUCCESS);
+      OpDone(C);
+    }
+    return;
+  case 3:
+    if (!OpOk(C)) {
+      OpRespondStatus(C, OpStatus(C));
+      OpDone(C);
+      return;
+    }
+    Op->Index++;
+    OpGoto(C, 2);
+    return;
+  default:
+    OpRespondStatus(C, OpStatus(C));
+    OpDone(C);
+    return;
+  }
+}
+
+static void RunSmsStoreStatus(MBIM_CORE *C) {
+  MW W;
+  if (C->Op.Step == 0) {
+    OpIssue(C, 1, MbimAtSmsStorage, NULL, 0);
+    return;
+  }
+  if (!OpOk(C)) {
+    OpRespondStatus(C, OpStatus(C));
+  } else {
+    InfoBegin(C, &W, false);
+    BuildSmsStatus(&W,
+                   C->SmsTotal != 0 && C->SmsUsed >= C->SmsTotal
+                       ? MBIM_SMS_STATUS_FLAG_MESSAGE_STORE_FULL
+                       : MBIM_SMS_STATUS_FLAG_NONE,
+                   MBIM_MESSAGE_INDEX_NONE);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+  }
+  OpDone(C);
+}
+
+static void RunOp(MBIM_CORE *C) {
+  uint32_t Routine = C->Op.Routine;
+  MW W;
+  if (OpLostSim(C) ||
+      (C->SimAbsent && Routine != RtSubscriber && OpUsesSim(Routine))) {
+    if (C->Op.AccessLocked) {
+      TaskPush(C, MbimAtAccessLock, 0, 0);
+    }
+    switch (Routine) {
+    case RtSubscriber:
+      FinishSubscriber(C);
+      return;
+    case RtRegistration:
+      InfoBegin(C, &W, false);
+      BuildRegistration(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+      break;
+    case RtPacketQuery:
+      InfoBegin(C, &W, false);
+      BuildPacketService(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+      break;
+    default:
+      OpRespondStatus(C, MBIM_STATUS_SIM_NOT_INSERTED);
+      break;
+    }
+    OpDone(C);
+    return;
+  }
+  switch (Routine) {
+  case RtInit:
+    RunInit(C);
+    break;
+  case RtTask:
+    RunTask(C);
+    break;
+  case RtSubscriber:
+    RunSubscriber(C);
+    break;
+  case RtRadioQuery:
+    RunRadio(C, false);
+    break;
+  case RtRadioSet:
+    RunRadio(C, true);
+    break;
+  case RtPinQuery:
+    RunPin(C, false);
+    break;
+  case RtPinSet:
+    RunPin(C, true);
+    break;
+  case RtPinList:
+    RunPinList(C);
+    break;
+  case RtHomeProvider:
+    RunHomeProvider(C);
+    break;
+  case RtVisibleProviders:
+    RunVisibleProviders(C);
+    break;
+  case RtRegistration:
+    RunRegistration(C, false);
+    break;
+  case RtRegisterSet:
+    RunRegistration(C, true);
+    break;
+  case RtPacketQuery:
+    RunPacket(C, false);
+    break;
+  case RtPacketSet:
+    RunPacket(C, true);
+    break;
+  case RtSignal:
+    RunSignal(C);
+    break;
+  case RtConnect:
+    RunConnect(C);
+    break;
+  case RtDisconnect:
+    RunDisconnect(C);
+    break;
+  case RtAttach:
+    RunAttach(C, false);
+    break;
+  case RtAttachSet:
+    RunAttach(C, true);
+    break;
+  case RtSmsSetup:
+    RunSmsSetup(C);
+    break;
+  case RtSmsConfigQuery:
+    RunSmsConfig(C, false);
+    break;
+  case RtSmsConfigSet:
+    RunSmsConfig(C, true);
+    break;
+  case RtSmsRead:
+    RunSmsRead(C);
+    break;
+  case RtSmsSend:
+    RunSmsSend(C);
+    break;
+  case RtSmsDelete:
+    RunSmsDelete(C);
+    break;
+  case RtSmsStoreStatus:
+    RunSmsStoreStatus(C);
+    break;
+  default:
+    OpDone(C);
+    break;
+  }
+}
+
+static bool AtReady(const MBIM_CORE *C) {
+  return C->ModemState == MbimModemReady && C->InitDone;
+}
+
+static void AnswerNotReady(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd) {
+  MW W;
+  InfoBegin(C, &W, false);
+  switch (Cmd->Routine) {
+  case RtSubscriber:
+    BuildSubscriber(C, &W, ReadyStateNow(C));
+    break;
+  case RtRadioSet:
+    C->DesiredRadioOn = Cmd->P.Radio.State == MBIM_RADIO_ON;
+    BuildRadio(C, &W, C->DesiredRadioOn);
+    break;
+  case RtRadioQuery:
+    BuildRadio(C, &W, C->DesiredRadioOn);
+    break;
+  default:
+    SendDone(C, Cmd, MBIM_STATUS_NOT_INITIALIZED, NULL);
+    return;
+  }
+  SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+}
+
+static void PendingRemove(MBIM_CORE *C, uint32_t I) {
+  C->PendingCount--;
+  memmove(&C->Pending[I], &C->Pending[I + 1U],
+          (C->PendingCount - I) * sizeof(C->Pending[0]));
+}
+
+static void AnswerDeviceCaps(MBIM_CORE *C) {
+  const bool Starting =
+      C->ModemState == MbimModemBooting ||
+      (C->ModemState == MbimModemReady && !C->InitDone);
+  const bool IdentityReady =
+      (C->Stats.InitFlags & (MbimInitDeviceIdRead | MbimInitFirmwareQueryDone)) ==
+      (MbimInitDeviceIdRead | MbimInitFirmwareQueryDone);
+  const bool Hold = Starting && !IdentityReady &&
+                    (C->Imei[0] == '\0' || C->Firmware[0] == '\0');
+  uint32_t I = 0;
+  MW W;
+  while (I < C->PendingCount) {
+    if (C->Pending[I].Routine != RtDeviceCaps ||
+        (Hold && C->Now < C->Pending[I].DueMs)) {
+      I++;
+      continue;
+    }
+    if (Hold)
+      C->Stats.InitFlags |= MbimInitCapsDeadline;
+    InfoBegin(C, &W, false);
+    BuildDeviceCaps(C, &W);
+    SendDone(C, &C->Pending[I], MBIM_STATUS_SUCCESS, &W);
+    PendingRemove(C, I);
+  }
+}
+
+static bool StartNextOp(MBIM_CORE *C) {
+  static const struct {
+    uint32_t Job;
+    uint32_t Routine;
+  } Jobs[] = {{JOB_SUBSCRIBER, RtSubscriber},
+              {JOB_ATTACH, RtAttach},
+              {JOB_SMS_SETUP, RtSmsSetup},
+              {JOB_REGISTRATION, RtRegistration},
+              {JOB_SIGNAL, RtSignal}};
+  uint32_t I;
+  if (C->ModemState == MbimModemReady && C->InitPending &&
+      C->Now >= C->InitAt) {
+    OpStart(C, RtInit, NULL);
+    return true;
+  }
+  if (AtReady(C) && C->TaskCount != 0) {
+    OpStart(C, RtTask, NULL);
+    return true;
+  }
+  for (I = 0; I < C->PendingCount; I++) {
+    if (C->Pending[I].Routine != RtDeviceCaps) {
+      if (AtReady(C)) {
+        OpStart(C, C->Pending[I].Routine, &C->Pending[I]);
+      } else {
+        AnswerNotReady(C, &C->Pending[I]);
+      }
+      PendingRemove(C, I);
+      return true;
+    }
+  }
+  if (!AtReady(C)) {
+    return false;
+  }
+  for (I = 0; I < sizeof(Jobs) / sizeof(Jobs[0]); I++) {
+    if ((C->Jobs & Jobs[I].Job) != 0) {
+      C->Jobs &= ~Jobs[I].Job;
+      OpStart(C, Jobs[I].Routine, NULL);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void Pump(MBIM_CORE *C) {
+  uint32_t Round;
+  for (Round = 0; Round < 256U; Round++) {
+    AtEngineTick(&C->At, C->Now);
+    AnswerDeviceCaps(C);
+    if (C->Op.Routine == RtNone) {
+      if (!StartNextOp(C)) {
+        break;
+      }
+    } else if (C->Op.InFlight) {
+      break;
+    } else if (C->ModemState != MbimModemReady) {
+      if (C->Op.HasCommand) {
+        AnswerNotReady(C, &C->Op.Command);
+      }
+      OpDone(C);
+    } else if (C->Op.WaitUntil > C->Now) {
+      break;
+    } else {
+      RunOp(C);
+    }
+  }
+}
+
+static bool TidInUse(const MBIM_CORE *C, uint32_t Tid) {
+  uint32_t I;
+  if (C->Op.Routine != RtNone && C->Op.HasCommand &&
+      C->Op.Command.TransactionId == Tid) {
+    return true;
+  }
+  for (I = 0; I < C->PendingCount; I++) {
+    if (C->Pending[I].TransactionId == Tid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
+  Cmd->Routine = Routine;
+  Cmd->SimGeneration = C->SimGeneration;
+  Cmd->DueMs = C->Now + MBIM_CORE_CAPS_WAIT_MS;
+  if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS) {
+    SendDone(C, Cmd, MBIM_STATUS_BUSY, NULL);
+    return;
+  }
+  C->Pending[C->PendingCount++] = *Cmd;
+}
+
+static bool PinTextValid(const char *Pin, bool Required) {
+  size_t N = StrLen(Pin, 17);
+  if (N == 0) {
+    return !Required;
+  }
+  return N <= 16U && AllDigits(Pin, N);
+}
+
+static void HandleSubscribeList(MBIM_CORE *C, const MBIM_CORE_COMMAND *Cmd,
+                                const uint8_t *Info, size_t Len) {
+  uint32_t Count;
+  uint32_t I;
+  bool ServiceAll[MBIM_CORE_SERVICES] = {false};
+  uint32_t Mask[MBIM_CORE_SERVICES] = {0};
+  MW W;
+  if (!InU32(Info, Len, 0, &Count) || Count > 32U) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  for (I = 0; I < Count; I++) {
+    size_t Abs;
+    size_t Size;
+    uint32_t Cids;
+    uint32_t J;
+    uint32_t Service;
+    if (!InOl(Info, Len, 0, 4U + I * 8U, &Abs, &Size) || Size < 20U ||
+        !InU32(Info, Len, Abs + 16U, &Cids) || Cids > (Size - 20U) / 4U) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Service = ServiceByUuid(Info + Abs);
+    if (Service == MBIM_CORE_SERVICES) {
+      continue;
+    }
+    if (Cids == 0) {
+      ServiceAll[Service] = true;
+    }
+    for (J = 0; J < Cids; J++) {
+      uint32_t Cid = Rd32(Info + Abs + 20U + J * 4U);
+      if (Cid < 32U) {
+        Mask[Service] |= 1U << Cid;
+      }
+    }
+  }
+  C->SubscribeAll = false;
+  memcpy(C->SubscribeServiceAll, ServiceAll, sizeof(ServiceAll));
+  memcpy(C->SubscribeMask, Mask, sizeof(Mask));
+  InfoBegin(C, &W, false);
+  BuildSubscribeList(C, &W);
+  SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+}
+
+static uint32_t InAccess(const uint8_t *B, size_t Len, size_t Base, size_t Off,
+                         uint32_t IpType, MBIM_CORE_ACCESS *Access) {
+  int Rc;
+  if (!InU32(B, Len, Base + Off + 28U, &Access->Auth) ||
+      Access->Auth > MBIM_AUTH_PROTOCOL_MSCHAPV2 ||
+      IpType > MBIM_CONTEXT_IP_TYPE_IPV4_AND_IPV6) {
+    return MBIM_STATUS_INVALID_PARAMETERS;
+  }
+  if (Access->Auth == MBIM_AUTH_PROTOCOL_MSCHAPV2) {
+    return MBIM_STATUS_NO_DEVICE_SUPPORT;
+  }
+  Access->IpType = IpType;
+  Rc = InOlString(B, Len, Base, Off, Access->Apn, sizeof(Access->Apn));
+  if (Rc != IN_OK) {
+    return Rc == IN_MALFORMED ? MBIM_STATUS_INVALID_PARAMETERS
+                              : MBIM_STATUS_INVALID_ACCESS_STRING;
+  }
+  Rc = InOlString(B, Len, Base, Off + 8U, Access->User, sizeof(Access->User));
+  if (Rc == IN_OK) {
+    Rc = InOlString(B, Len, Base, Off + 16U, Access->Password,
+                    sizeof(Access->Password));
+  }
+  if (Rc != IN_OK) {
+    return Rc == IN_MALFORMED ? MBIM_STATUS_INVALID_PARAMETERS
+                              : MBIM_STATUS_INVALID_USER_NAME_PWD;
+  }
+  return MBIM_STATUS_SUCCESS;
+}
+
+static void HandleConnectSet(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                             const uint8_t *Info, size_t Len) {
+  MBIM_CORE_ACCESS *Access = &Cmd->P.Connect.Access;
+  uint32_t Status;
+  if (Len < MBIM_SET_CONNECT_FIXED_SIZE ||
+      Rd32(Info) >= C->Config.MaxSessions ||
+      Rd32(Info + 4) > MBIM_ACTIVATION_COMMAND_ACTIVATE) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  Cmd->P.Connect.SessionId = Rd32(Info);
+  if (Rd32(Info + 4) == MBIM_ACTIVATION_COMMAND_DEACTIVATE) {
+    Queue(C, Cmd, RtDisconnect);
+    return;
+  }
+  memcpy(Access->ContextType, Info + 44, 16);
+  Status = InAccess(Info, Len, 0, 8, Rd32(Info + 40), Access);
+  if (Status != MBIM_STATUS_SUCCESS) {
+    SendDone(C, Cmd, Status, NULL);
+    return;
+  }
+  Queue(C, Cmd, RtConnect);
+}
+
+static bool InAttachContexts(const uint8_t *Info, size_t Len,
+                             MBIM_CORE_ATTACH *Contexts) {
+  uint32_t Seen = 0;
+  uint32_t Count;
+  uint32_t I;
+  if (!InU32(Info, Len, 4, &Count) || Count != MBIM_CORE_ATTACH_CONTEXTS) {
+    return false;
+  }
+  for (I = 0; I < MBIM_CORE_ATTACH_CONTEXTS; I++) {
+    uint32_t Roaming;
+    size_t Abs;
+    size_t Size;
+    if (!InOl(Info, Len, 0, 8U + I * 8U, &Abs, &Size) ||
+        Size < MBIM_LTE_ATTACH_CONTEXT_FIXED_SIZE) {
+      return false;
+    }
+    Roaming = Rd32(Info + Abs + 4);
+    if (Roaming >= MBIM_CORE_ATTACH_CONTEXTS || (Seen & (1U << Roaming)) != 0 ||
+        InAccess(Info, Abs + Size, Abs, 12, Rd32(Info + Abs),
+                 &Contexts[Roaming].Access) != MBIM_STATUS_SUCCESS) {
+      return false;
+    }
+    Contexts[Roaming].Source = Rd32(Info + Abs + 8);
+    Seen |= 1U << Roaming;
+  }
+  return true;
+}
+
+static void HandleAttachConfig(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                               const uint8_t *Info, size_t Len) {
+  const bool Set = Cmd->CommandType == MBIM_COMMAND_TYPE_SET;
+  uint32_t Operation;
+  MW W;
+  if (C->ReadyState != MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    SendDone(C, Cmd,
+             Set ? MBIM_STATUS_WRITE_FAILURE : MBIM_STATUS_READ_FAILURE, NULL);
+    return;
+  }
+  if (!Set) {
+    InfoBegin(C, &W, false);
+    BuildAttachConfig(C, &W);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  }
+  AttachDefaults(Cmd->P.Attach.Contexts);
+  if (!InU32(Info, Len, 0, &Operation) ||
+      (Operation != MBIM_LTE_ATTACH_OPERATION_RESTORE_FACTORY &&
+       (Operation != MBIM_LTE_ATTACH_OPERATION_DEFAULT ||
+        !InAttachContexts(Info, Len, Cmd->P.Attach.Contexts)))) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  Queue(C, Cmd, RtAttachSet);
+}
+
+static void HandleSmsSend(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                          const uint8_t *Info, size_t Len) {
+  static const char Hex[] = "0123456789ABCDEF";
+  uint32_t Format;
+  size_t Record;
+  size_t RecordSize;
+  size_t Pdu;
+  size_t PduSize;
+  size_t I;
+  uint32_t Smsc;
+  if (!InU32(Info, Len, 0, &Format) ||
+      !InOl(Info, Len, 0, 4, &Record, &RecordSize)) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  if (Format != MBIM_SMS_FORMAT_PDU) {
+    SendDone(C, Cmd, MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED, NULL);
+    return;
+  }
+  if (RecordSize < 8U ||
+      !InOl(Info, Record + RecordSize, Record, 0, &Pdu, &PduSize) ||
+      PduSize < 2U || PduSize > MBIM_SMS_MAX_PDU_BYTES) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  Smsc = Info[Pdu];
+  if (Smsc > 11U || Smsc + 1U >= PduSize) {
+    SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  Cmd->P.SmsSend.TpduLength = (uint32_t)(PduSize - 1U - Smsc);
+  for (I = 0; I < PduSize; I++) {
+    Cmd->P.SmsSend.Hex[I * 2U] = Hex[Info[Pdu + I] >> 4];
+    Cmd->P.SmsSend.Hex[I * 2U + 1U] = Hex[Info[Pdu + I] & 0xFU];
+  }
+  Cmd->P.SmsSend.Hex[PduSize * 2U] = '\0';
+  Queue(C, Cmd, RtSmsSend);
+}
+
+static void HandleBasicConnect(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                               const uint8_t *Info, size_t Len) {
+  bool Set = Cmd->CommandType == MBIM_COMMAND_TYPE_SET;
+  uint32_t V;
+  MW W;
+  switch (Cmd->Cid) {
+  case MBIM_CID_DEVICE_CAPS:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtDeviceCaps);
+    return;
+  case MBIM_CID_SUBSCRIBER_READY_STATUS:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtSubscriber);
+    return;
+  case MBIM_CID_RADIO_STATE:
+    if (!Set) {
+      Queue(C, Cmd, RtRadioQuery);
+      return;
+    }
+    if (!InU32(Info, Len, 0, &V) || V > MBIM_RADIO_ON) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Cmd->P.Radio.State = V;
+    Queue(C, Cmd, RtRadioSet);
+    return;
+  case MBIM_CID_PIN:
+    if (!Set) {
+      Queue(C, Cmd, RtPinQuery);
+      return;
+    }
+    if (Len < 24U || !InU32(Info, Len, 0, &Cmd->P.Pin.Type) ||
+        !InU32(Info, Len, 4, &Cmd->P.Pin.Operation) ||
+        Cmd->P.Pin.Operation > MBIM_PIN_OPERATION_CHANGE ||
+        InOlString(Info, Len, 0, 8, Cmd->P.Pin.Pin, sizeof(Cmd->P.Pin.Pin)) !=
+            IN_OK ||
+        InOlString(Info, Len, 0, 16, Cmd->P.Pin.NewPin,
+                   sizeof(Cmd->P.Pin.NewPin)) != IN_OK ||
+        !PinTextValid(Cmd->P.Pin.Pin, true) ||
+        !PinTextValid(Cmd->P.Pin.NewPin,
+                      Cmd->P.Pin.Operation == MBIM_PIN_OPERATION_CHANGE ||
+                          Cmd->P.Pin.Type == MBIM_PIN_TYPE_PUK1)) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Queue(C, Cmd, RtPinSet);
+    return;
+  case MBIM_CID_PIN_LIST:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtPinList);
+    return;
+  case MBIM_CID_HOME_PROVIDER:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtHomeProvider);
+    return;
+  case MBIM_CID_PREFERRED_PROVIDERS:
+    if (Set) {
+      break;
+    }
+    InfoBegin(C, &W, false);
+    BuildProviders(C, &W, false);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_VISIBLE_PROVIDERS:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtVisibleProviders);
+    return;
+  case MBIM_CID_REGISTER_STATE:
+    if (!Set) {
+      Queue(C, Cmd, RtRegistration);
+      return;
+    }
+    if (Len < 16U || !InU32(Info, Len, 8, &Cmd->P.Register.Action) ||
+        Cmd->P.Register.Action > MBIM_REGISTER_ACTION_MANUAL ||
+        InOlString(Info, Len, 0, 0, Cmd->P.Register.ProviderId,
+                   sizeof(Cmd->P.Register.ProviderId)) != IN_OK ||
+        (Cmd->P.Register.Action == MBIM_REGISTER_ACTION_MANUAL &&
+         (StrLen(Cmd->P.Register.ProviderId, 8) < 5U ||
+          !AllDigits(Cmd->P.Register.ProviderId,
+                     StrLen(Cmd->P.Register.ProviderId, 8))))) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Queue(C, Cmd, RtRegisterSet);
+    return;
+  case MBIM_CID_PACKET_SERVICE:
+    if (!Set) {
+      Queue(C, Cmd, RtPacketQuery);
+      return;
+    }
+    if (!InU32(Info, Len, 0, &V) || V > MBIM_PACKET_SERVICE_ACTION_DETACH) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Cmd->P.Packet.Action = V;
+    Queue(C, Cmd, RtPacketSet);
+    return;
+  case MBIM_CID_SIGNAL_STATE:
+    if (!Set) {
+      Queue(C, Cmd, RtSignal);
+      return;
+    }
+    if (Len < 12U) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    C->SignalInterval = Rd32(Info) != 0 ? Rd32(Info) : SIGNAL_INTERVAL_DEFAULT;
+    C->RssiThreshold =
+        Rd32(Info + 4) != 0 ? Rd32(Info + 4) : RSSI_THRESHOLD_DEFAULT;
+    C->ErrorRateThreshold = Rd32(Info + 8) != 0
+                                ? Rd32(Info + 8)
+                                : MBIM_SIGNAL_THRESHOLD_DISABLED;
+    InfoBegin(C, &W, false);
+    BuildSignal(C, &W);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_CONNECT:
+    if (Set) {
+      HandleConnectSet(C, Cmd, Info, Len);
+      return;
+    }
+    if (!InU32(Info, Len, 0, &V) || V >= C->Config.MaxSessions) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    InfoBegin(C, &W, false);
+    BuildConnect(C, &W, V);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_PROVISIONED_CONTEXTS:
+    if (Set) {
+      break;
+    }
+    InfoBegin(C, &W, false);
+    MwU32(&W, 0);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_IP_CONFIGURATION:
+    if (Set) {
+      break;
+    }
+    if (!InU32(Info, Len, 0, &V) || V >= C->Config.MaxSessions) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    if (C->Sessions[V].State != MBIM_ACTIVATION_STATE_ACTIVATED) {
+      SendDone(C, Cmd, MBIM_STATUS_CONTEXT_NOT_ACTIVATED, NULL);
+      return;
+    }
+    InfoBegin(C, &W, false);
+    BuildIpConfiguration(C, &W, V);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_DEVICE_SERVICES:
+    if (Set) {
+      break;
+    }
+    InfoBegin(C, &W, false);
+    BuildDeviceServices(&W);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST:
+    if (!Set) {
+      break;
+    }
+    HandleSubscribeList(C, Cmd, Info, Len);
+    return;
+  case MBIM_CID_PACKET_STATISTICS: {
+    MBIM_CORE_PACKET_STATS Stats;
+    if (Set) {
+      break;
+    }
+    memset(&Stats, 0, sizeof(Stats));
+    if (C->Io.GetPacketStatistics != NULL) {
+      C->Io.GetPacketStatistics(C->Io.Context, &Stats);
+    }
+    InfoBegin(C, &W, false);
+    MwU32(&W, Stats.InDiscards);
+    MwU32(&W, Stats.InErrors);
+    MwU64(&W, Stats.InOctets);
+    MwU64(&W, Stats.InPackets);
+    MwU64(&W, Stats.OutOctets);
+    MwU64(&W, Stats.OutPackets);
+    MwU32(&W, Stats.OutErrors);
+    MwU32(&W, Stats.OutDiscards);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  }
+  case MBIM_CID_NETWORK_IDLE_HINT:
+    if (Set) {
+      if (!InU32(Info, Len, 0, &V) || V > MBIM_NETWORK_IDLE_HINT_ENABLED) {
+        SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+        return;
+      }
+      C->IdleHint = V;
+    }
+    InfoBegin(C, &W, false);
+    MwU32(&W, C->IdleHint);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  case MBIM_CID_EMERGENCY_MODE:
+    if (Set) {
+      break;
+    }
+    InfoBegin(C, &W, false);
+    MwU32(&W, MBIM_EMERGENCY_MODE_OFF);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+    return;
+  default:
+    break;
+  }
+  SendDone(C, Cmd, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL);
+}
+
+static void HandleSms(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                      const uint8_t *Info, size_t Len) {
+  bool Set = Cmd->CommandType == MBIM_COMMAND_TYPE_SET;
+  uint32_t Format;
+  switch (Cmd->Cid) {
+  case MBIM_CID_SMS_CONFIGURATION:
+    if (!Set) {
+      Queue(C, Cmd, RtSmsConfigQuery);
+      return;
+    }
+    if (!InU32(Info, Len, 0, &Format) ||
+        InOlString(Info, Len, 0, 4, Cmd->P.Smsc.Address,
+                   sizeof(Cmd->P.Smsc.Address)) != IN_OK) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    if (Format != MBIM_SMS_FORMAT_PDU) {
+      SendDone(C, Cmd, MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED, NULL);
+      return;
+    }
+    {
+      const char *A = Cmd->P.Smsc.Address;
+      size_t N = StrLen(A, sizeof(Cmd->P.Smsc.Address));
+      bool Plus = N != 0 && A[0] == '+';
+      if (N < 2U || !AllDigits(A + (Plus ? 1 : 0), N - (Plus ? 1U : 0U))) {
+        SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+        return;
+      }
+      Cmd->P.Smsc.Type = Plus ? 145U : 129U;
+    }
+    Queue(C, Cmd, RtSmsConfigSet);
+    return;
+  case MBIM_CID_SMS_READ:
+    if (Set) {
+      break;
+    }
+    if (!InU32(Info, Len, 0, &Format) || Len < 12U ||
+        !InU32(Info, Len, 4, &Cmd->P.Sms.Flag) ||
+        !InU32(Info, Len, 8, &Cmd->P.Sms.Index) ||
+        Cmd->P.Sms.Flag > MBIM_SMS_FLAG_DRAFT ||
+        (Cmd->P.Sms.Flag == MBIM_SMS_FLAG_INDEX &&
+         Cmd->P.Sms.Index == MBIM_MESSAGE_INDEX_NONE)) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    if (Format != MBIM_SMS_FORMAT_PDU) {
+      SendDone(C, Cmd, MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED, NULL);
+      return;
+    }
+    Queue(C, Cmd, RtSmsRead);
+    return;
+  case MBIM_CID_SMS_SEND:
+    if (!Set) {
+      break;
+    }
+    HandleSmsSend(C, Cmd, Info, Len);
+    return;
+  case MBIM_CID_SMS_DELETE:
+    if (!Set) {
+      break;
+    }
+    if (Len < 8U || !InU32(Info, Len, 0, &Cmd->P.Sms.Flag) ||
+        !InU32(Info, Len, 4, &Cmd->P.Sms.Index) ||
+        Cmd->P.Sms.Flag > MBIM_SMS_FLAG_DRAFT ||
+        (Cmd->P.Sms.Flag == MBIM_SMS_FLAG_INDEX &&
+         Cmd->P.Sms.Index == MBIM_MESSAGE_INDEX_NONE)) {
+      SendDone(C, Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+      return;
+    }
+    Queue(C, Cmd, RtSmsDelete);
+    return;
+  case MBIM_CID_SMS_MESSAGE_STORE_STATUS:
+    if (Set) {
+      break;
+    }
+    Queue(C, Cmd, RtSmsStoreStatus);
+    return;
+  default:
+    break;
+  }
+  SendDone(C, Cmd, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL);
+}
+
+static void HandleExtensions(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd,
+                             const uint8_t *Info, size_t Len) {
+  MW W;
+  if (Cmd->Cid == MBIM_CID_LTE_ATTACH_CONFIG) {
+    HandleAttachConfig(C, Cmd, Info, Len);
+  } else if (Cmd->Cid == MBIM_CID_LTE_ATTACH_STATUS &&
+             Cmd->CommandType == MBIM_COMMAND_TYPE_QUERY) {
+    InfoBegin(C, &W, false);
+    BuildAttachStatus(C, &W);
+    SendDone(C, Cmd, MBIM_STATUS_SUCCESS, &W);
+  } else {
+    SendDone(C, Cmd, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL);
+  }
+}
+
+static void HandleCommand(MBIM_CORE *C, uint32_t Tid, const uint8_t *Payload,
+                          size_t Len) {
+  MBIM_CORE_COMMAND Cmd;
+  const uint8_t *Uuid = Payload;
+  uint32_t Cid = Rd32(Payload + 16);
+  uint32_t Type = Rd32(Payload + 20);
+  uint32_t InfoLen = Rd32(Payload + 24);
+  const uint8_t *Info = Payload + MBIM_COMMAND_PAYLOAD_HEADER_SIZE;
+  if ((size_t)InfoLen != Len - MBIM_COMMAND_PAYLOAD_HEADER_SIZE) {
+    FunctionError(C, Tid, MBIM_ERROR_LENGTH_MISMATCH);
+    return;
+  }
+  if (TidInUse(C, Tid)) {
+    FunctionError(C, Tid, MBIM_ERROR_DUPLICATED_TID);
+    return;
+  }
+  memset(&Cmd, 0, sizeof(Cmd));
+  Cmd.TransactionId = Tid;
+  Cmd.Cid = Cid;
+  Cmd.CommandType = Type;
+  Cmd.Service = ServiceByUuid(Uuid);
+  if (Cmd.Service == MBIM_CORE_SERVICES) {
+    SendDoneRaw(C, Tid, Uuid, Cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL);
+    return;
+  }
+  if (Type > MBIM_COMMAND_TYPE_SET) {
+    SendDone(C, &Cmd, MBIM_STATUS_INVALID_PARAMETERS, NULL);
+    return;
+  }
+  if (Cmd.Service == SVC_BASIC) {
+    HandleBasicConnect(C, &Cmd, Info, InfoLen);
+  } else if (Cmd.Service == SVC_SMS) {
+    HandleSms(C, &Cmd, Info, InfoLen);
+  } else {
+    HandleExtensions(C, &Cmd, Info, InfoLen);
+  }
+}
+
+static void CloseFunction(MBIM_CORE *C) {
+  uint32_t I;
+  C->Opened = false;
+  C->ReasmActive = false;
+  C->PendingCount = 0;
+  C->Op.HasCommand = false;
+  C->Op.WaitUntil = 0;
+  C->OutUsed = 0;
+  C->OutFragment = 0;
+  for (I = 0; I < C->Config.MaxSessions; I++) {
+    ReleaseContexts(C, &C->Sessions[I]);
+    SessionDown(C, I, false);
+  }
+}
+
+static void HandleCommandFragment(MBIM_CORE *C, const uint8_t *M,
+                                  size_t Len) {
+  uint32_t Tid = Rd32(M + 8);
+  uint32_t Total;
+  uint32_t Current;
+  size_t Chunk;
+  if (Len < MBIM_FRAGMENTED_HEADER_SIZE) {
+    FunctionError(C, Tid, MBIM_ERROR_LENGTH_MISMATCH);
+    return;
+  }
+  Total = Rd32(M + 12);
+  Current = Rd32(M + 16);
+  Chunk = Len - MBIM_FRAGMENTED_HEADER_SIZE;
+  if (Total == 0 || Current >= Total) {
+    FunctionError(C, Tid, MBIM_ERROR_FRAGMENT_OUT_OF_SEQUENCE);
+    return;
+  }
+  if (Current == 0) {
+    if (C->ReasmActive) {
+      FunctionError(C, C->ReasmTid, MBIM_ERROR_FRAGMENT_OUT_OF_SEQUENCE);
+      C->ReasmActive = false;
+    }
+    if (Chunk < MBIM_COMMAND_PAYLOAD_HEADER_SIZE) {
+      FunctionError(C, Tid, MBIM_ERROR_LENGTH_MISMATCH);
+      return;
+    }
+    if (Chunk > sizeof(C->Reasm)) {
+      FunctionError(C, Tid, MBIM_ERROR_MAX_TRANSFER);
+      return;
+    }
+    memcpy(C->Reasm, M + MBIM_FRAGMENTED_HEADER_SIZE, Chunk);
+    C->ReasmLength = Chunk;
+    C->ReasmTid = Tid;
+    C->ReasmTotal = Total;
+    C->ReasmNext = 1;
+    C->ReasmActive = Total > 1U;
+    C->ReasmDeadline = C->Now + MBIM_CORE_FRAGMENT_TIMEOUT_MS;
+  } else {
+    if (!C->ReasmActive || Tid != C->ReasmTid || Total != C->ReasmTotal ||
+        Current != C->ReasmNext) {
+      FunctionError(C, Tid, MBIM_ERROR_FRAGMENT_OUT_OF_SEQUENCE);
+      if (C->ReasmActive && Tid == C->ReasmTid) {
+        C->ReasmActive = false;
+      }
+      return;
+    }
+    if (Chunk > sizeof(C->Reasm) - C->ReasmLength) {
+      C->ReasmActive = false;
+      FunctionError(C, Tid, MBIM_ERROR_MAX_TRANSFER);
+      return;
+    }
+    memcpy(C->Reasm + C->ReasmLength, M + MBIM_FRAGMENTED_HEADER_SIZE, Chunk);
+    C->ReasmLength += Chunk;
+    C->ReasmNext++;
+    C->ReasmDeadline = C->Now + MBIM_CORE_FRAGMENT_TIMEOUT_MS;
+    if (C->ReasmNext < C->ReasmTotal) {
+      return;
+    }
+    C->ReasmActive = false;
+  }
+  HandleCommand(C, Tid, C->Reasm, C->ReasmLength);
+}
+
+static void ForgetNetwork(MBIM_CORE *C) {
+  memset(C->Reg, 0, sizeof(C->Reg));
+  C->Reg[REG_CS].Stat = REG_UNKNOWN;
+  C->Reg[REG_PS].Stat = REG_UNKNOWN;
+  C->AttachState = ATTACH_UNKNOWN;
+  C->CopsMode = VALUE_UNKNOWN;
+  C->ProviderId[0] = '\0';
+  C->ProviderName[0] = '\0';
+  C->Rssi = VALUE_UNKNOWN;
+  C->ErrorRate = VALUE_UNKNOWN;
+  C->SwRadioOn = false;
+}
+
+void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config,
+                        const MBIM_CORE_IO *Io) {
+  AT_ENGINE_IO AtIo;
+  size_t I;
+  memset(Core, 0, sizeof(*Core));
+  if (Config != NULL) {
+    Core->Config = *Config;
+  }
+  if (Io != NULL) {
+    Core->Io = *Io;
+  }
+  if (Core->Config.MaxControlTransfer == 0 ||
+      Core->Config.MaxControlTransfer > MBIM_CORE_MAX_CONTROL_TRANSFER) {
+    Core->Config.MaxControlTransfer = MBIM_CORE_MAX_CONTROL_TRANSFER;
+  }
+  if (Core->Config.MaxControlTransfer < MBIM_CORE_MIN_CONTROL_TRANSFER) {
+    Core->Config.MaxControlTransfer = MBIM_CORE_MIN_CONTROL_TRANSFER;
+  }
+  if (Core->Config.MaxSessions == 0) {
+    Core->Config.MaxSessions = 1;
+  }
+  if (Core->Config.MaxSessions > MBIM_CORE_MAX_SESSIONS) {
+    Core->Config.MaxSessions = MBIM_CORE_MAX_SESSIONS;
+  }
+  Core->Mct = Core->Config.MaxControlTransfer;
+  Core->SubscribeAll = true;
+  Core->DesiredRadioOn = !Core->Config.RadioOff;
+  Core->SignalInterval = SIGNAL_INTERVAL_DEFAULT;
+  Core->RssiThreshold = RSSI_THRESHOLD_DEFAULT;
+  Core->ErrorRateThreshold = MBIM_SIGNAL_THRESHOLD_DISABLED;
+  Core->IndicatedRssi = MBIM_RSSI_UNKNOWN;
+  Core->IndicatedErrorRate = MBIM_ERROR_RATE_UNKNOWN;
+  Core->IndicatedRegisterState = MBIM_REGISTER_STATE_UNKNOWN;
+  Core->IndicatedPacketState = MBIM_PACKET_SERVICE_STATE_UNKNOWN;
+  ForgetNetwork(Core);
+  ClearSimCache(Core);
+  for (I = 0; I < MBIM_CORE_MAX_SESSIONS; I++) {
+    Core->Sessions[I].State = MBIM_ACTIVATION_STATE_DEACTIVATED;
+    Core->Sessions[I].InterfaceId = INTERFACE_NONE;
+    memcpy(Core->Sessions[I].Access.ContextType, mContextNone, 16);
+  }
+  memset(&AtIo, 0, sizeof(AtIo));
+  AtIo.Context = Core;
+  AtIo.Write = CoreAtWrite;
+  AtIo.Line = CoreAtLine;
+  AtIo.Complete = CoreAtComplete;
+  AtIo.Urc = CoreAtUrc;
+  AtEngineInitialize(&Core->At, &AtIo);
+}
+
+MBIM_CORE_RESULT MbimCoreSubmitFragment(MBIM_CORE *Core, const void *Data,
+                                        size_t Length, uint64_t NowMs) {
+  const uint8_t *M = Data;
+  uint32_t Type;
+  uint32_t MessageLength;
+  uint32_t Tid;
+  Core->Now = NowMs;
+  if (M == NULL || Length < MBIM_MESSAGE_HEADER_SIZE) {
+    FunctionError(Core, 0, MBIM_ERROR_LENGTH_MISMATCH);
+    Pump(Core);
+    return MbimCoreInvalid;
+  }
+  Type = Rd32(M);
+  MessageLength = Rd32(M + 4);
+  Tid = Rd32(M + 8);
+  if ((size_t)MessageLength != Length) {
+    FunctionError(Core, Tid, MBIM_ERROR_LENGTH_MISMATCH);
+  } else if (Length > Core->Config.MaxControlTransfer) {
+    FunctionError(Core, Tid, MBIM_ERROR_MAX_TRANSFER);
+  } else if (Type == MBIM_OPEN_MSG) {
+    uint32_t Mct;
+    if (Length < MBIM_OPEN_MSG_SIZE) {
+      FunctionError(Core, Tid, MBIM_ERROR_LENGTH_MISMATCH);
+    } else {
+      Mct = Rd32(M + 12);
+      if (Core->Opened) {
+        CloseFunction(Core);
+      }
+      Core->OutUsed = 0;
+      Core->OutFragment = 0;
+      if (Mct < MBIM_CORE_MIN_CONTROL_TRANSFER) {
+        SendStatusMessage(Core, MBIM_OPEN_DONE, Tid,
+                          MBIM_STATUS_INVALID_PARAMETERS);
+      } else {
+        Core->Mct = Mct < Core->Config.MaxControlTransfer
+                        ? Mct
+                        : Core->Config.MaxControlTransfer;
+        Core->Opened = true;
+        Core->SubscribeAll = true;
+        memset(Core->SubscribeServiceAll, 0, sizeof(Core->SubscribeServiceAll));
+        memset(Core->SubscribeMask, 0, sizeof(Core->SubscribeMask));
+        SendStatusMessage(Core, MBIM_OPEN_DONE, Tid, MBIM_STATUS_SUCCESS);
+      }
+    }
+  } else if (!Core->Opened) {
+    FunctionError(Core, Tid, MBIM_ERROR_NOT_OPENED);
+  } else if (Type == MBIM_CLOSE_MSG) {
+    CloseFunction(Core);
+    SendStatusMessage(Core, MBIM_CLOSE_DONE, Tid, MBIM_STATUS_SUCCESS);
+  } else if (Type == MBIM_COMMAND_MSG) {
+    HandleCommandFragment(Core, M, Length);
+  } else if (Type == MBIM_HOST_ERROR_MSG) {
+    if (Core->ReasmActive && Core->ReasmTid == Tid) {
+      Core->ReasmActive = false;
+    }
+  } else {
+    FunctionError(Core, Tid, MBIM_ERROR_UNKNOWN);
+  }
+  Pump(Core);
+  return MbimCoreOk;
+}
+
+MBIM_CORE_RESULT MbimCoreFetchResponse(MBIM_CORE *Core, void *Buffer,
+                                       size_t Capacity, size_t *Length,
+                                       bool *More) {
+  uint8_t *Out = Buffer;
+  const uint8_t *Msg;
+  size_t MsgLen;
+  size_t Fragment;
+  uint32_t Type;
+  bool Finished;
+  if (Core == NULL || Length == NULL || More == NULL) {
+    return MbimCoreInvalid;
+  }
+  *Length = 0;
+  *More = Core->OutUsed != 0;
+  if (Core->OutUsed == 0) {
+    return MbimCoreEmpty;
+  }
+  if (Out == NULL) {
+    return MbimCoreInvalid;
+  }
+  MsgLen = Rd32(Core->Out);
+  Msg = Core->Out + 4;
+  Type = Rd32(Msg);
+  Fragment = Capacity < Core->Mct ? Capacity : Core->Mct;
+  if (Type == MBIM_COMMAND_DONE || Type == MBIM_INDICATE_STATUS_MSG) {
+    size_t PayloadLen = MsgLen - MBIM_FRAGMENTED_HEADER_SIZE;
+    size_t ChunkCap;
+    size_t Total;
+    size_t Offset;
+    size_t Chunk;
+    if (Fragment <= MBIM_FRAGMENTED_HEADER_SIZE) {
+      return MbimCoreBufferTooSmall;
+    }
+    if (Core->OutFragment == 0) {
+      Core->OutChunkBytes = (uint32_t)(Fragment - MBIM_FRAGMENTED_HEADER_SIZE);
+    }
+    ChunkCap = Core->OutChunkBytes;
+    Total = (PayloadLen + ChunkCap - 1U) / ChunkCap;
+    if (Total == 0) {
+      Total = 1;
+    }
+    Offset = (size_t)Core->OutFragment * ChunkCap;
+    Chunk = PayloadLen - Offset < ChunkCap ? PayloadLen - Offset : ChunkCap;
+    if (Chunk > Fragment - MBIM_FRAGMENTED_HEADER_SIZE) {
+      return MbimCoreBufferTooSmall;
+    }
+    Wr32(Out, Type);
+    Wr32(Out + 4, (uint32_t)(MBIM_FRAGMENTED_HEADER_SIZE + Chunk));
+    memcpy(Out + 8, Msg + 8, 4);
+    Wr32(Out + 12, (uint32_t)Total);
+    Wr32(Out + 16, Core->OutFragment);
+    memcpy(Out + MBIM_FRAGMENTED_HEADER_SIZE,
+           Msg + MBIM_FRAGMENTED_HEADER_SIZE + Offset, Chunk);
+    *Length = MBIM_FRAGMENTED_HEADER_SIZE + Chunk;
+    Core->OutFragment++;
+    Finished = Core->OutFragment >= Total;
+  } else {
+    if (Fragment < MsgLen) {
+      return MbimCoreBufferTooSmall;
+    }
+    memcpy(Out, Msg, MsgLen);
+    *Length = MsgLen;
+    Finished = true;
+  }
+  if (Finished) {
+    size_t Used = MsgLen + 4U;
+    memmove(Core->Out, Core->Out + Used, Core->OutUsed - Used);
+    Core->OutUsed -= Used;
+    Core->OutFragment = 0;
+  }
+  *More = Core->OutUsed != 0;
+  return MbimCoreOk;
+}
+
+void MbimCoreAtReceive(MBIM_CORE *Core, const void *Data, size_t Length,
+                       uint64_t NowMs) {
+  Core->Now = NowMs;
+  AtEngineFeed(&Core->At, Data, Length, NowMs);
+  Pump(Core);
+}
+
+void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
+                           uint64_t NowMs) {
+  Core->Now = NowMs;
+  if (State == MbimModemReady && Core->ModemState != MbimModemReady) {
+    Core->ModemState = MbimModemReady;
+    Core->InitPending = true;
+    Core->InitAt =
+        Core->ModemReadyUrc ? 0 : NowMs + MBIM_CORE_MODEM_READY_WAIT_MS;
+  } else if ((uint32_t)State != Core->ModemState) {
+    Core->ModemState = (uint32_t)State;
+    if (State == MbimModemBooting) {
+      Core->Stats.LastInitAtId = MbimAtNone;
+      Core->Stats.InitFlags = 0;
+    }
+    Core->InitPending = false;
+    Core->InitDone = false;
+    Core->ModemReadyUrc = false;
+    AtEngineReset(&Core->At);
+    Core->Jobs = 0;
+    Core->TaskCount = 0;
+    Core->Cpin = CpinUnknown;
+    Core->SimAbsent = false;
+    ClearSimCache(Core);
+    ForgetNetwork(Core);
+    AllSessionsDown(Core);
+    if (ReadyStateNow(Core) != Core->IndicatedReadyState) {
+      IndicateSubscriber(Core);
+    }
+    IndicateNetworkChanges(Core);
+  }
+  Pump(Core);
+}
+
+void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs) {
+  Core->Now = NowMs;
+  if (Core->ReasmActive && NowMs >= Core->ReasmDeadline) {
+    Core->ReasmActive = false;
+    FunctionError(Core, Core->ReasmTid, MBIM_ERROR_TIMEOUT_FRAGMENT);
+  }
+  if (Core->SubscriberAt != 0 && NowMs >= Core->SubscriberAt) {
+    Core->SubscriberAt = 0;
+    Core->Jobs |= JOB_SUBSCRIBER;
+  }
+  if (Core->SignalAt != 0 && NowMs >= Core->SignalAt) {
+    SignalEvaluate(Core);
+  }
+  Pump(Core);
+}
+
+uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core) {
+  uint64_t Next = AtEngineNextDeadline(&Core->At);
+  if (Core->ReasmActive && Core->ReasmDeadline < Next)
+    Next = Core->ReasmDeadline;
+  if (Core->SubscriberAt && Core->SubscriberAt < Next)
+    Next = Core->SubscriberAt;
+  if (Core->SignalAt && Core->SignalAt < Next)
+    Next = Core->SignalAt;
+  for (uint32_t I = 0; I < Core->PendingCount; ++I) {
+    const MBIM_CORE_COMMAND *Cmd = &Core->Pending[I];
+    if (Cmd->Routine == RtDeviceCaps && Cmd->DueMs < Next)
+      Next = Cmd->DueMs;
+    if (Cmd->Routine != RtDeviceCaps && Core->Op.Routine == RtNone)
+      return 0;
+  }
+  if (Core->Op.Routine == RtNone) {
+    if (Core->ModemState == MbimModemReady && Core->InitPending &&
+        Core->InitAt < Next)
+      Next = Core->InitAt;
+    if (AtReady(Core) && (Core->TaskCount || Core->Jobs))
+      return 0;
+  } else if (!Core->Op.InFlight && Core->Op.WaitUntil < Next) {
+    Next = Core->Op.WaitUntil;
+  }
+  return Next <= Core->Now ? 0 : Next;
+}
+
+void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot) {
+  uint32_t State;
+  uint32_t Class;
+  uint32_t I;
+  *Snapshot = Core->Stats;
+  RegistrationNow(Core, &State, &Class);
+  Snapshot->ModemState = Core->ModemState;
+  Snapshot->InitDone = Core->InitDone ? 1U : 0U;
+  Snapshot->ReadyState = Core->ReadyState;
+  Snapshot->RegisterState = State;
+  Snapshot->PacketState = PacketStateNow(Core);
+  Snapshot->RadioOn = Core->SwRadioOn ? 1U : 0U;
+  Snapshot->RadioWanted = Core->DesiredRadioOn ? 1U : 0U;
+  Snapshot->RejectCause = RejectCauseNow(Core);
+  Snapshot->SessionsUp = 0;
+  for (I = 0; I < Core->Config.MaxSessions; I++) {
+    if (Core->Sessions[I].State == MBIM_ACTIVATION_STATE_ACTIVATED) {
+      Snapshot->SessionsUp |= 1U << I;
+    }
+  }
+}
