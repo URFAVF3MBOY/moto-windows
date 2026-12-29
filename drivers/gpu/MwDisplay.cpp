@@ -508,12 +508,17 @@ void MwDisplay::ScanThread(PVOID)
             if (idle || w == STATUS_WAIT_1 || MwUs() < target - 200) continue;
         }
         if (s_ready) {
+            const ULONG line = MwScanLine();
+            if (line < height) {
+                const LONG64 at = MwUs() + (LONG64)(height - line) * 3344 / 1000;
+                if (at < vb + 2000) { if (tick == vb) tick = at; vb = at; }
+            }
             while (MwScanLine() < height && MwUs() < vb + 1000) YieldProcessor();
             const bool drawn = MwDrawn(s_nextPa, s_nextValue) || MwUs() - s_nextSince > MW_DRAW_LIMIT;
             KIRQL q;
             KeRaiseIrql(DISPATCH_LEVEL, &q);
             now = MwUs();
-            if (!drawn) { static LONG64 last; if (last != s_nextValue) { last = s_nextValue; Ev('h', s_next, s_nextFlip, s_nextValue); } else Ev('H', s_next, MwUs() - s_nextSince, vb - now); }
+            if (!drawn) { static LONG64 last; if (last != s_nextValue) { last = s_nextValue; Ev('h', s_next, s_nextFlip, s_nextValue); } }
             bool ok = drawn && MwScanLine() >= height && now < vb + gap - 150;
             if (ok) MwScanSetAddress(s_fbPa[s_next]);
             KeLowerIrql(q);
