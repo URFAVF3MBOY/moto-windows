@@ -134,6 +134,7 @@ typedef enum {
   MbimAtAttachAccess,
   MbimAtImsSetup,
   MbimAtRat,
+  MbimAtLteOnly,
   MbimAtWifiState,
   MbimAtWifiAssociation,
   MbimAtRfIndex,

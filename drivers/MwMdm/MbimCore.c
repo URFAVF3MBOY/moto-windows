@@ -234,6 +234,7 @@ static const AT_ENTRY mAt[MbimAtCount] = {
     [MbimAtSmsDeleteFlag] = {"AT+CMGD=1,%1u", NULL, 30000},
     [MbimAtImsSetup] = {"AT+EIMSCFG=1,0,0,0,1,1", NULL, 5000},
     [MbimAtRat] = {"AT+ERAT=22,128", NULL, 5000},
+    [MbimAtLteOnly] = {"AT+E5GOPT=1", NULL, 5000},
     [MbimAtWifiState] = {"AT+EWIFIEN=\"wlan0\",1,0", NULL, 5000},
     [MbimAtWifiAssociation] =
         {"AT+EWIFIASC=\"wlan0\",0,\"0\",\"0\"", NULL, 5000},
@@ -266,7 +267,8 @@ static const uint32_t mInitSequence[] = {
     MbimAtRadioOff,      MbimAtCsReport,     MbimAtPsReport,
     MbimAtContextEvents, MbimAtAttachEvents, MbimAtSignalReport,
     MbimAtDataAllow,     MbimAtDataSim,      MbimAtDataSettings,
-    MbimAtImsSetup,      MbimAtRat,          MbimAtWifiState,
+    MbimAtImsSetup,      MbimAtRat,          MbimAtLteOnly,
+    MbimAtWifiState,
     MbimAtWifiAssociation, MbimAtRfIndex};
 #define INIT_SEQUENCE_COUNT (sizeof(mInitSequence) / sizeof(mInitSequence[0]))
 
