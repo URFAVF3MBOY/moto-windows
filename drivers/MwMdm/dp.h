@@ -105,7 +105,7 @@ static int dppoll(void)
     wr = R(Dp[0], 0xC60) & 0x3FFFF; if (wr >= PITS) return 0;
     while (PitAt != wr && n < 256) {
         volatile ULONG *e = Pit + 4 * PitAt; ULONG a = e[0], l = a >> 16, id = (a >> 3 & 0x1FFF) | (e[3] << 5 & 0xE000), i; __dsb(15);
-        if (!a || (!(a & 1) && !e[1])) { U64 now = us(); ULONG l0 = 0; if (!Late) Late = now; if (!a && e[3] && e[3] < 0x100 && (now - Bare < 100000 || now - Late > 2000)) l0 = bare(b);
+        if (!a || (!(a & 1) && !e[1])) { U64 now = us(); ULONG l0 = 0; if (!Late) Late = now; if (!a && !e[1] && e[3] < 0x100 && (now - Bare < 100000 || now - Late > 2000)) l0 = bare(b);
             if (l0) { if (!DpBare) V("  first entry without contents", PitAt); Bare = now; Late = 0; DpIn++; DpBare++; Cb.Packet(Cb.Ctx, chan, (const U8 *)b, l0); back(0, NextB); NextB = NextB + 1 == BATS ? 0 : NextB + 1; e[0] = e[1] = e[2] = e[3] = 0; PitAt = PitAt + 1 == PITS ? 0 : PitAt + 1; n++; continue; }
             if (now - Late > 1000000) { V("  entry never came", PitAt); V("  number", e[3]); Strange++; } break; } Late = 0;
         if (a & 1) chan = a >> 16 & 0xFF;
