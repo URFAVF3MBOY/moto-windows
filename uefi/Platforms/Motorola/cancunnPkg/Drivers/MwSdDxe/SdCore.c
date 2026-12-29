@@ -30,6 +30,8 @@
 #define SDC_FIFO_CFG   0x228
 #define TOP_CONTROL    0x00
 #define TOP_CMD        0x04
+#define TOP_MARK       0x0C
+#define MARK_1V8       0x5414u
 
 #define CFG_MODE       (1u << 0)
 #define CFG_CKPDN      (1u << 1)
@@ -185,6 +187,7 @@ STATIC
 VOID
 SdPowerCycle (VOID)
 {
+  SD_W32 (SD_TOP + TOP_MARK, 0);
   SdPmicUpdate (MT6369_VMC_CON0, 1, 0);
   SdPmicUpdate (MT6369_VMCH_CON0, 1, 0);
   SdPmicUpdate (MT6369_VMCH_EINT, 1, 0);
@@ -201,6 +204,7 @@ STATIC
 VOID
 SdPowerOff (VOID)
 {
+  SD_W32 (SD_TOP + TOP_MARK, 0);
   SdPmicUpdate (MT6369_VMC_CON0, 1, 0);
   SdPmicUpdate (MT6369_VMCH_CON0, 1, 0);
 }
@@ -400,6 +404,33 @@ STATIC INT32 SdHighSpeed (VOID);
 STATIC VOID  SdFaster (VOID);
 
 STATIC
+BOOLEAN
+SdVoltageSwitch (VOID (*Lower)(VOID))
+{
+  UINT32 R;
+  if (SdCmd (11, 0, RSP_R1, 1u << 30, &R) != SD_OK) {
+    return FALSE;
+  }
+  SdClr (MSDC_CFG, CFG_CKPDN);
+  SD_STALL (1000);
+  UINT32 Low = SdR (MSDC_PS);
+  if (Low & (1u << 16)) {
+    SD_LOG (("sdcard: CMD11 without an answer on DAT (PS %08x)\n", Low));
+    return FALSE;
+  }
+  if (Lower != 0) {
+    Lower ();
+  }
+  SD_STALL (15000);
+  SdSet (MSDC_CFG, CFG_CKPDN);
+  SD_STALL (3000);
+  UINT32 High = SdR (MSDC_PS);
+  SdClr (MSDC_CFG, CFG_CKPDN);
+  SD_LOG (("sdcard: 1.8 V: PS %08x -> %08x\n", Low, High));
+  return (High & (0xFu << 16)) == (0xFu << 16);
+}
+
+STATIC
 INT32
 SdInit (BOOLEAN PowerCycle)
 {
@@ -438,9 +469,13 @@ SdInit (BOOLEAN PowerCycle)
     SdResetHw ();
   }
 
-  UINT32 i;
+  STATIC BOOLEAN Failed18;
+  UINT32 i, S18 = 0;
+  if (V2 && !Failed18 && SD_R32 (SD_TOP + TOP_MARK) == MARK_1V8) {
+    S18 = 1u << 24;
+  }
   for (i = 0; i < 100; i++) {
-    St = SdAppCmd (41, (V2 ? 0x40000000u : 0) | 0x00FF8000u, RSP_R3, R);
+    St = SdAppCmd (41, (V2 ? 0x40000000u : 0) | 0x00FF8000u | S18, RSP_R3, R);
     if (St != SD_OK) {
       SD_LOG (("sdcard: ACMD41 st %d (try %u)\n", St, i));
       return St == SD_ETIMEOUT ? SD_ENOCARD : St;
@@ -455,6 +490,10 @@ SdInit (BOOLEAN PowerCycle)
   SD_LOG (("sdcard: ACMD41 OCR %08x after %u tries\n", R[0], i));
   if ((R[0] & 0x80000000u) == 0) {
     return SD_ETIMEOUT;
+  }
+  if (S18 != 0 && (R[0] & 0x41000000u) == 0x41000000u && !SdVoltageSwitch (0)) {
+    Failed18 = TRUE;
+    return SD_EDATA;
   }
 
   if ((St = SdCmd (2, 0, RSP_R2, 0, mSd.Cid)) != SD_OK) {
@@ -776,6 +815,8 @@ SdFaster (VOID)
 #ifndef SD_NO_PMIC
 #define VOSEL_1V8  4u
 
+STATIC VOID SdLower18 (VOID) { SdPmicUpdate (MT6369_VMC_VOSEL, 0xF, VOSEL_1V8); }
+
 STATIC
 BOOLEAN
 SdSwitch18 (VOID)
@@ -805,23 +846,11 @@ SdSwitch18 (VOID)
   if ((R & 0xC1000000u) != 0xC1000000u) {
     return FALSE;
   }
-  if (SdCmd (11, 0, RSP_R1, 1u << 30, &R) != SD_OK) {
+  if (!SdVoltageSwitch (SdLower18) || SdPmicRead (MT6369_VMC_VOSEL) < 0 ||
+      (SdPmicRead (MT6369_VMC_VOSEL) & 0xF) != (INT32)VOSEL_1V8) {
     return FALSE;
   }
-  SdClr (MSDC_CFG, CFG_CKPDN);
-  SD_STALL (1000);
-  UINT32 Low = SdR (MSDC_PS);
-  if (Low & (1u << 16)) {
-    SD_LOG (("sdcard: CMD11 without an answer on DAT (PS %08x)\n", Low));
-    return FALSE;
-  }
-  SdPmicUpdate (MT6369_VMC_VOSEL, 0xF, VOSEL_1V8);
-  SD_STALL (15000);
-  SdSet (MSDC_CFG, CFG_CKPDN);
-  SD_STALL (3000);
-  UINT32 High = SdR (MSDC_PS);
-  SdClr (MSDC_CFG, CFG_CKPDN);
-  SD_LOG (("sdcard: 1.8 V: PS %08x -> %08x, VMC %02x\n", Low, High, (UINT32)SdPmicRead (MT6369_VMC_VOSEL)));
-  return (High & (0xFu << 16)) == (0xFu << 16);
+  SD_W32 (SD_TOP + TOP_MARK, MARK_1V8);
+  return TRUE;
 }
 #endif
