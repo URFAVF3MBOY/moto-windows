@@ -106,6 +106,7 @@ static volatile LONG g_FwRunning;
 static ULONG64 g_Bvnc;
 static GPU_MEMCTX g_JobMem;
 static GPU_JOBCTX g_Job;
+static MDL *g_PbMdl[2048];
 static GPU_BLOCK g_Pb[2048];
 static volatile LONG g_FlIds;
 static struct {
@@ -154,15 +155,44 @@ static BOOLEAN FwAllocBlock(GPU_BLOCK *b, ULONG size)
     return TRUE;
 }
 
+static VOID FwFreeBlock(GPU_BLOCK *b);
+
+static BOOLEAN FwAllocPbPages(GPU_BLOCK *b, ULONG size)
+{
+    PHYSICAL_ADDRESS lo, hi, skip;
+    PVOID va;
+    PMDL mdl;
+    lo.QuadPart = 0;
+    hi.QuadPart = 0xFFFFFFFFFLL;
+    skip.QuadPart = 0;
+    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    if (!mdl) return FALSE;
+    va = MmGetMdlByteCount(mdl) == size ?
+         MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE, (MM_PAGE_PRIORITY)(NormalPagePriority | MdlMappingNoExecute)) : NULL;
+    if (!va) { MmFreePagesFromMdl(mdl); ExFreePool(mdl); return FALSE; }
+    MwHwCleanRange(va, size);
+    MmUnmapLockedPages(va, mdl);
+    g_PbMdl[b - g_Pb] = mdl;
+    b->Va = (IMG_UINT8 *)mdl;
+    b->Pa = (IMG_UINT64)(ULONG_PTR)MmGetMdlPfnArray(mdl);
+    b->Size = size;
+    return TRUE;
+}
+
 static BOOLEAN FwAllocPb(GPU_BLOCK *b, ULONG size)
 {
     PHYSICAL_ADDRESS lo, hi, bound;
+    if (g_MwFlags & 0x8000) return FwAllocPbPages(b, size);
     if (FwAllocBlock(b, size)) return TRUE;
     lo.QuadPart = 0x100000000LL;
     hi.QuadPart = 0xFFFFFFFFFLL;
     bound.QuadPart = 0;
     b->Va = (IMG_UINT8 *)MmAllocateContiguousMemorySpecifyCache(size, lo, hi, bound, MmWriteCombined);
-    if (!b->Va) return FALSE;
+    if (!b->Va) {
+        if (!FwAllocPbPages(b, size)) return FALSE;
+        Log("gpu: parameter buffer of %u KiB made of single pages\n", size >> 10);
+        return TRUE;
+    }
     b->Pa = (IMG_UINT64)MmGetPhysicalAddress(b->Va).QuadPart;
     b->Size = size;
     Log("gpu: parameter buffer of %u KiB above 4 GiB at %llx\n", size >> 10, b->Pa);
@@ -171,7 +201,12 @@ static BOOLEAN FwAllocPb(GPU_BLOCK *b, ULONG size)
 
 static VOID FwFreeBlock(GPU_BLOCK *b)
 {
-    if (b->Va) MmFreeContiguousMemorySpecifyCache(b->Va, b->Size, MmWriteCombined);
+    if (b >= g_Pb && b < g_Pb + ARRAY_SIZE(g_Pb) && g_PbMdl[b - g_Pb]) {
+        PMDL mdl = g_PbMdl[b - g_Pb];
+        g_PbMdl[b - g_Pb] = NULL;
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+    } else if (b->Va) MmFreeContiguousMemorySpecifyCache(b->Va, b->Size, MmWriteCombined);
     b->Va = NULL;
 }
 

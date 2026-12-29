@@ -24,6 +24,12 @@ typedef struct {
 } GPU_FREELIST;
 
 STATIC IMG_UINT32
+GpuPbPage (IMG_UINT64 Pb, IMG_UINT32 I)
+{
+  return (Pb >> 63) ? (IMG_UINT32)((CONST IMG_UINT64 *)(void *)Pb)[I] : (IMG_UINT32)(Pb >> GPU_PM_PAGE_SHIFT) + I;
+}
+
+STATIC IMG_UINT32
 GpuFlReadyPages (CONST GPU_FL_PARAMS *P, IMG_UINT32 Pages)
 {
   IMG_UINT32 Ready = ((Pages * P->GrowThreshold) / 100u) & ~((GPU_FL_BASE_ALIGN / 4u) - 1u);
@@ -64,7 +70,7 @@ GpuFlInit (GPU_FREELIST *F, GPU_FW *Fw, CONST GPU_FL_PARAMS *P, volatile IMG_UIN
   Entry     = (volatile IMG_UINT32 *)(StateCpu + Off + (FirstMissing ? 4u : 0u));
   n         = P->InitPages - (FirstMissing ? 1u : 0u);
   for (i = 0; i < n; i++) {
-    Entry[i] = (IMG_UINT32)((PbPa >> GPU_PM_PAGE_SHIFT) + i);
+    Entry[i] = GpuPbPage (PbPa, i);
   }
   Ready   = GpuFlReadyPages (P, P->InitPages);
   Current = P->InitPages - Ready;
@@ -112,7 +118,7 @@ GpuFlGrow (GPU_FREELIST *F, volatile IMG_UINT8 *Cpu, IMG_UINT64 PbPa, IMG_UINT32
     Off       = GPU_FL_STATE_SIZE + ((StartPage * 4u) & ~(GPU_FL_BASE_ALIGN - 1u));
     Entry     = (volatile IMG_UINT32 *)(Cpu + Off);
     for (i = 0; i < Pages; i++) {
-      Entry[i] = (IMG_UINT32)((PbPa >> GPU_PM_PAGE_SHIFT) + i);
+      Entry[i] = GpuPbPage (PbPa, i);
     }
     GPU_BARRIER ();
     F->Current += Pages;
@@ -142,7 +148,7 @@ GpuFlRebuild (GPU_FREELIST *F, volatile IMG_UINT8 *Cpu, CONST IMG_UINT64 *PbPa, 
     Entry = (volatile IMG_UINT32 *)(Cpu + GPU_FL_STATE_SIZE +
                                     (((F->MaxPages - Done - Pages) * 4u) & ~(GPU_FL_BASE_ALIGN - 1u))) + Skip;
     for (i = 0; i < Pages - Skip; i++) {
-      Entry[i] = (IMG_UINT32)((PbPa[b] >> GPU_PM_PAGE_SHIFT) + i);
+      Entry[i] = GpuPbPage (PbPa[b], i);
     }
     Done += Pages;
   }
