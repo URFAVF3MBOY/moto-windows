@@ -1,4 +1,7 @@
 #include <windows.h>
+#define COBJMACROS
+#include <d3d11.h>
+#include <dxgi1_3.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +22,7 @@ static PFN_vkGetDeviceProcAddr g_vgdpa;
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) \
-    X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer)
+    X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkQueueWaitIdle) X(vkGetImageSubresourceLayout)
 
 #define QLOCKS 16
 static SRWLOCK g_qlock[QLOCKS];
@@ -35,7 +38,7 @@ static PFN_vkEnumerateInstanceExtensionProperties v_vkEnumerateInstanceExtension
 static PFN_vkEnumerateDeviceExtensionProperties v_vkEnumerateDeviceExtensionProperties;
 
 typedef struct { HWND hwnd; } wsi_surface;
-#define MAXIMG 4
+#define MAXIMG 5
 typedef struct {
     VkDevice dev;
     HWND hwnd;
@@ -50,6 +53,14 @@ typedef struct {
     VkCommandPool pool;
     VkCommandBuffer cb;
     VkFence fence;
+    ID3D11Device *dx;
+    ID3D11DeviceContext *dc;
+    IDXGISwapChain1 *dsc;
+    VkFence done[MAXIMG];
+    HANDLE thread, work, moved;
+    volatile LONG queued, shown, quit, bad;
+    LONG acquired;
+    UINT interval;
 } wsi_swapchain;
 
 static const char *g_inst_ext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
@@ -128,31 +139,69 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(const VkInstanceCreateInf
     return r;
 }
 
+static struct { VkDevice dev; int users; } g_one;
+static SRWLOCK g_onelock = SRWLOCK_INIT;
+static PFN_vkDestroyDevice v_vkDestroyDevice;
+static PFN_vkDestroyInstance v_vkDestroyInstance;
+static VKAPI_ATTR void VKAPI_CALL w_DestroyDevice(VkDevice dev, const VkAllocationCallbacks *a)
+{
+#ifdef _M_ARM64EC
+    a = NULL;
+#endif
+    if (!dev) return;
+    AcquireSRWLockExclusive(&g_onelock);
+    const int last = dev != g_one.dev || --g_one.users == 0;
+    if (last && dev == g_one.dev) g_one.dev = VK_NULL_HANDLE;
+    if (last) v_vkDestroyDevice(dev, a);
+    ReleaseSRWLockExclusive(&g_onelock);
+}
+static VKAPI_ATTR void VKAPI_CALL w_DestroyInstance(VkInstance inst, const VkAllocationCallbacks *a)
+{
+#ifdef _M_ARM64EC
+    a = NULL;
+#endif
+    AcquireSRWLockExclusive(&g_onelock);
+    const int used = g_one.users;
+    ReleaseSRWLockExclusive(&g_onelock);
+    if (!used && inst) v_vkDestroyInstance(inst, a);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *dev)
 {
 #ifdef _M_ARM64EC
     a = NULL;
 #endif
     VkDeviceCreateInfo c = *ci;
+    AcquireSRWLockExclusive(&g_onelock);
+    if (g_one.dev) {
+        *dev = g_one.dev;
+        g_one.users++;
+        fprintf(stderr, "pvr_vk: vkCreateDevice: the process's device again, user %d\n", g_one.users);
+        ReleaseSRWLockExclusive(&g_onelock);
+        return VK_SUCCESS;
+    }
     fprintf(stderr, "pvr_vk: vkCreateDevice extensions:");
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) fprintf(stderr, " %s", ci->ppEnabledExtensionNames[i]);
     fprintf(stderr, "\n");
-    const char *keep[64];
-    uint32_t n = 0, host = 0, fd = 0, dmabuf = 0;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount && n < 62; i++) {
-        const char *e = ci->ppEnabledExtensionNames[i];
-        if (!strcmp(e, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) { host = 1; continue; }
-        if (!strcmp(e, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
-        fd |= !strcmp(e, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-        dmabuf |= !strcmp(e, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-        keep[n++] = e;
-    }
-    if (host && !fd) keep[n++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
-    if (host && !dmabuf) keep[n++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+    uint32_t n = 0, m = 0;
+    v_vkEnumerateDeviceExtensionProperties(pd, NULL, &m, NULL);
+    VkExtensionProperties *all = calloc(m ? m : 1, sizeof(*all));
+    const char **keep = calloc(m ? m : 1, sizeof(*keep));
+    if (!all || !keep) { free(all); free((void *)keep); ReleaseSRWLockExclusive(&g_onelock); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    v_vkEnumerateDeviceExtensionProperties(pd, NULL, &m, all);
+    for (uint32_t i = 0; i < m; i++)
+        if (strcmp(all[i].extensionName, "VK_EXT_buffer_device_address")) keep[n++] = all[i].extensionName;
     c.enabledExtensionCount = n;
     c.ppEnabledExtensionNames = keep;
     VkResult r = v_vkCreateDevice(pd, &c, a, dev);
-    fprintf(stderr, "pvr_vk: vkCreateDevice -> %d\n", r);
+    fprintf(stderr, "pvr_vk: vkCreateDevice with all %u extensions -> %d\n", n, r);
+    free(all);
+    free((void *)keep);
+    if (r == VK_SUCCESS) {
+        if (!v_vkDestroyDevice) v_vkDestroyDevice = (PFN_vkDestroyDevice)g_vgdpa(*dev, "vkDestroyDevice");
+        g_one.dev = *dev; g_one.users = 1;
+    }
+    ReleaseSRWLockExclusive(&g_onelock);
     if (r == VK_SUCCESS && !d_vkGetDeviceQueue) {
 #define DL(f) d_##f = (PFN_##f)g_vgdpa(*dev, #f);
         DEV_FNS(DL)
@@ -239,9 +288,207 @@ static int mem_type(uint32_t bits, VkMemoryPropertyFlags want)
     return -1;
 }
 
+typedef struct { unsigned char *cpu; uint64_t size; uint32_t alloc, pq; volatile uint64_t *fence; } host_reg;
+#define MAXHOSTREG 256
+static host_reg g_hreg[MAXHOSTREG];
+static SRWLOCK g_hlock = SRWLOCK_INIT;
+
+typedef struct { DWORD tid; uint64_t size; int n; host_reg r[MAXIMG]; } dx_capture;
+static dx_capture *g_cap;
+static SRWLOCK g_dxlock = SRWLOCK_INIT;
+#define MAXDXSC 16
+static wsi_swapchain *g_dxsc[MAXDXSC];
+
+static DWORD WINAPI dx_thread(void *p)
+{
+    wsi_swapchain *sc = p;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    for (;;) {
+        while (sc->shown == sc->queued) {
+            if (sc->quit) return 0;
+            WaitForSingleObject(sc->work, INFINITE);
+        }
+        VkResult r = d_vkWaitForFences(sc->dev, 1, &sc->done[sc->shown % sc->count], VK_TRUE, 2000000000ull);
+        HRESULT hr = r == VK_SUCCESS && !sc->bad ? IDXGISwapChain1_Present(sc->dsc, sc->interval, 0) : S_OK;
+        if (r != VK_SUCCESS || FAILED(hr)) {
+            if (!InterlockedExchange(&sc->bad, 1)) fprintf(stderr, "pvr_vk: swapchain stopped: fence %d, present %08lx\n", r, (unsigned long)hr);
+        } else if (hr == DXGI_STATUS_OCCLUDED) {
+            Sleep(8);
+        }
+        InterlockedIncrement(&sc->shown);
+        SetEvent(sc->moved);
+    }
+}
+
+static void dx_close(wsi_swapchain *sc)
+{
+    if (sc->thread) {
+        InterlockedExchange(&sc->quit, 1);
+        SetEvent(sc->work);
+        WaitForSingleObject(sc->thread, 5000);
+        CloseHandle(sc->thread);
+        sc->thread = NULL;
+        q_enter(sc->queue);
+        d_vkQueueWaitIdle(sc->queue);
+        q_leave(sc->queue);
+    }
+    InterlockedExchange(&sc->bad, 1);
+    if (sc->dsc) { IDXGISwapChain1_Release(sc->dsc); sc->dsc = NULL; }
+    if (sc->dc) { ID3D11DeviceContext_ClearState(sc->dc); ID3D11DeviceContext_Flush(sc->dc); ID3D11DeviceContext_Release(sc->dc); sc->dc = NULL; }
+    if (sc->dx) { ID3D11Device_Release(sc->dx); sc->dx = NULL; }
+    for (int i = 0; i < MAXDXSC; i++) if (g_dxsc[i] == sc) g_dxsc[i] = NULL;
+}
+
+static int dx_image(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci, int i, const host_reg *r, uint32_t pitch)
+{
+    VkExternalMemoryImageCreateInfo ei = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei };
+    ic.imageType = VK_IMAGE_TYPE_2D;
+    ic.format = sc->format;
+    ic.extent = (VkExtent3D){ sc->w, sc->h, 1 };
+    ic.mipLevels = 1; ic.arrayLayers = (sc->w & 1) ? 2 : 1;
+    ic.samples = VK_SAMPLE_COUNT_1_BIT;
+    ic.tiling = VK_IMAGE_TILING_LINEAR;
+    ic.usage = ci->imageUsage;
+    ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult v = d_vkCreateImage(sc->dev, &ic, NULL, &sc->img[i]);
+    if (v) { sc->img[i] = VK_NULL_HANDLE; fprintf(stderr, "pvr_vk: linear swapchain image, usage %x: %d\n", (unsigned)ic.usage, v); return 0; }
+    VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+    VkSubresourceLayout l = { 0 };
+    d_vkGetImageSubresourceLayout(sc->dev, sc->img[i], &sr, &l);
+    VkMemoryRequirements mr;
+    d_vkGetImageMemoryRequirements(sc->dev, sc->img[i], &mr);
+    if (l.rowPitch != pitch || l.offset || (!(sc->w & 1) && mr.size > r->size)) {
+        fprintf(stderr, "pvr_vk: swapchain image pitch %llu offset %llu size %llu, buffer %u and %llu\n", (unsigned long long)l.rowPitch,
+                (unsigned long long)l.offset, (unsigned long long)mr.size, pitch, (unsigned long long)r->size);
+        return 0;
+    }
+    uint64_t need = mr.size > r->size ? mr.size : r->size;
+    int fd = srvemu_import_fd(r->alloc, r->pq, r->fence, r->cpu, r->size, need);
+    if (fd < 0) return 0;
+    VkImportMemoryFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi, need,
+        (uint32_t)mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+    v = d_vkAllocateMemory(sc->dev, &ai, NULL, &sc->imgmem[i]);
+    if (v) { sc->imgmem[i] = VK_NULL_HANDLE; srvemu_close(fd); }
+    else v = d_vkBindImageMemory(sc->dev, sc->img[i], sc->imgmem[i], 0);
+    if (v) fprintf(stderr, "pvr_vk: swapchain buffer import: %d\n", v);
+    return v == VK_SUCCESS;
+}
+
+static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
+{
+    AcquireSRWLockExclusive(&g_dxlock);
+    for (int i = 0; i < MAXDXSC; i++) if (g_dxsc[i] && g_dxsc[i]->hwnd == sc->hwnd) dx_close(g_dxsc[i]);
+    int slot = -1, ok = 0;
+    for (int i = 0; i < MAXDXSC && slot < 0; i++) if (!g_dxsc[i]) slot = i;
+    HMODULE md = LoadLibraryA("d3d11.dll"), mg = LoadLibraryA("dxgi.dll");
+    PFN_D3D11_CREATE_DEVICE cd = md ? (PFN_D3D11_CREATE_DEVICE)GetProcAddress(md, "D3D11CreateDevice") : NULL;
+    (void)mg;
+    DXGI_SWAP_CHAIN_DESC1 d = { 0 };
+    d.Width = sc->w; d.Height = sc->h;
+    d.Format = sc->format == VK_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = MAXIMG;
+    d.Scaling = DXGI_SCALING_STRETCH;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    HRESULT hr = E_FAIL;
+    IDXGIDevice1 *gd = NULL;
+    IDXGIAdapter *ad = NULL;
+    IDXGIFactory2 *f = NULL;
+    const uint32_t pitch = (sc->w * 4 + 7) & ~7u;
+    dx_capture cap = { GetCurrentThreadId(), (((uint64_t)pitch * sc->h + 0xfff) & ~0xfffull) + 0x1000 };
+    if (slot >= 0 && cd) hr = cd(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &sc->dx, NULL, &sc->dc);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(sc->dx, &IID_IDXGIDevice1, (void **)&gd);
+    if (SUCCEEDED(hr)) { IDXGIDevice1_SetMaximumFrameLatency(gd, 2); hr = IDXGIDevice1_GetAdapter(gd, &ad); }
+    if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory2, (void **)&f);
+    if (SUCCEEDED(hr)) {
+        AcquireSRWLockExclusive(&g_hlock); g_cap = &cap; ReleaseSRWLockExclusive(&g_hlock);
+        hr = IDXGIFactory2_CreateSwapChainForHwnd(f, (IUnknown *)sc->dx, sc->hwnd, &d, NULL, NULL, &sc->dsc);
+        AcquireSRWLockExclusive(&g_hlock); g_cap = NULL; ReleaseSRWLockExclusive(&g_hlock);
+        IDXGIFactory2_MakeWindowAssociation(f, sc->hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    }
+    if (f) IDXGIFactory2_Release(f);
+    if (ad) IDXGIAdapter_Release(ad);
+    if (gd) IDXGIDevice1_Release(gd);
+    if (SUCCEEDED(hr) && cap.n == MAXIMG) {
+        sc->count = MAXIMG;
+        ok = 1;
+        for (int i = 0; i < MAXIMG && ok; i++) ok = dx_image(sc, ci, i, &cap.r[i], pitch);
+        VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        for (int i = 0; i < MAXIMG && ok; i++) ok = d_vkCreateFence(sc->dev, &fc, NULL, &sc->done[i]) == VK_SUCCESS;
+    }
+    if (ok) {
+        sc->interval = ci->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? 0 : 1;
+        sc->work = CreateEventA(NULL, FALSE, FALSE, NULL);
+        sc->moved = CreateEventA(NULL, FALSE, FALSE, NULL);
+        sc->thread = CreateThread(NULL, 0, dx_thread, sc, 0, NULL);
+        ok = sc->thread != NULL;
+    }
+    fprintf(stderr, "pvr_vk: DXGI swapchain %ux%u format %d usage %x mode %d: %08lx, %d buffers -> %s\n", sc->w, sc->h, sc->format,
+            (unsigned)ci->imageUsage, ci->presentMode, (unsigned long)hr, cap.n, ok ? "drawn straight into them" : "copies");
+    if (ok) g_dxsc[slot] = sc;
+    else {
+        dx_close(sc);
+        sc->bad = 0;
+        for (int i = 0; i < MAXIMG; i++) {
+            if (sc->img[i]) d_vkDestroyImage(sc->dev, sc->img[i], NULL);
+            if (sc->imgmem[i]) d_vkFreeMemory(sc->dev, sc->imgmem[i], NULL);
+            if (sc->done[i]) d_vkDestroyFence(sc->dev, sc->done[i], NULL);
+            sc->img[i] = VK_NULL_HANDLE; sc->imgmem[i] = VK_NULL_HANDLE; sc->done[i] = VK_NULL_HANDLE;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dxlock);
+    return ok;
+}
+
+static VkResult dx_present(wsi_swapchain *sc, VkQueue q, const VkPresentInfoKHR *pi, uint32_t k)
+{
+    const uint32_t i = pi->pImageIndices[k];
+    if (sc->bad) return VK_ERROR_OUT_OF_DATE_KHR;
+    static LONG said;
+    if (i != sc->queued % sc->count && InterlockedIncrement(&said) < 5)
+        fprintf(stderr, "pvr_vk: picture %u presented, %ld was next\n", i, sc->queued % sc->count);
+    VkPipelineStageFlags few[8], *stages = few;
+    const uint32_t n = k == 0 ? pi->waitSemaphoreCount : 0;
+    if (n > 8 && !(stages = malloc(n * sizeof(*stages)))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t j = 0; j < n; j++) stages[j] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.waitSemaphoreCount = n;
+    si.pWaitSemaphores = pi->pWaitSemaphores;
+    si.pWaitDstStageMask = stages;
+    VkFence done = sc->done[sc->queued % sc->count];
+    d_vkResetFences(sc->dev, 1, &done);
+    q_enter(q);
+    VkResult r = d_vkQueueSubmit(q, 1, &si, done);
+    q_leave(q);
+    if (stages != few) free(stages);
+    if (r != VK_SUCCESS) return r;
+    InterlockedIncrement(&sc->queued);
+    SetEvent(sc->work);
+    return VK_SUCCESS;
+}
+
+static void dx_acquire(wsi_swapchain *sc)
+{
+    const LONG n = ++sc->acquired;
+    ULONGLONG t = GetTickCount64();
+    while (!sc->bad && sc->queued - sc->shown > 1 && n > 2 && GetTickCount64() - t < 1000) WaitForSingleObject(sc->moved, 50);
+}
+
 static void destroy_swapchain(wsi_swapchain *sc)
 {
     if (!sc) return;
+    if (sc->work) {
+        AcquireSRWLockExclusive(&g_dxlock);
+        dx_close(sc);
+        ReleaseSRWLockExclusive(&g_dxlock);
+        for (int i = 0; i < MAXIMG; i++) if (sc->done[i]) d_vkDestroyFence(sc->dev, sc->done[i], NULL);
+        CloseHandle(sc->work);
+        CloseHandle(sc->moved);
+    }
     for (uint32_t i = 0; i < sc->count; i++) { d_vkDestroyImage(sc->dev, sc->img[i], NULL); d_vkFreeMemory(sc->dev, sc->imgmem[i], NULL); }
     if (sc->buf) { d_vkDestroyBuffer(sc->dev, sc->buf, NULL); d_vkFreeMemory(sc->dev, sc->bufmem, NULL); }
     if (sc->fence) d_vkDestroyFence(sc->dev, sc->fence, NULL);
@@ -257,6 +504,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(VkDevice dev, const V
     sc->hwnd = ((wsi_surface *)(uintptr_t)ci->surface)->hwnd;
     sc->format = ci->imageFormat;
     sc->w = ci->imageExtent.width; sc->h = ci->imageExtent.height;
+    d_vkGetDeviceQueue(dev, 0, 0, &sc->queue);
+    static int copy = -1;
+    if (copy < 0) copy = getenv("MW_WSI_COPY") != NULL;
+    if (!copy && dx_open(sc, ci)) { *out = (VkSwapchainKHR)(uintptr_t)sc; return VK_SUCCESS; }
     sc->count = ci->minImageCount < 2 ? 2 : ci->minImageCount > MAXIMG ? MAXIMG : ci->minImageCount;
     for (uint32_t i = 0; i < sc->count; i++) {
         VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -282,7 +533,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(VkDevice dev, const V
         (uint32_t)mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
     if (d_vkAllocateMemory(dev, &ai, NULL, &sc->bufmem) || d_vkBindBufferMemory(dev, sc->buf, sc->bufmem, 0) ||
         d_vkMapMemory(dev, sc->bufmem, 0, VK_WHOLE_SIZE, 0, &sc->bufcpu)) { destroy_swapchain(sc); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-    d_vkGetDeviceQueue(dev, 0, 0, &sc->queue);
     VkCommandPoolCreateInfo pc = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0 };
     d_vkCreateCommandPool(dev, &pc, NULL, &sc->pool);
     VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, sc->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
@@ -318,6 +568,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_AcquireNextImageKHR(VkDevice dev, VkSwap
     wsi_swapchain *sc = (wsi_swapchain *)(uintptr_t)s;
     uint32_t w, h;
     client_size(sc->hwnd, &w, &h);
+    if (sc->work) {
+        if (sc->bad) return VK_ERROR_OUT_OF_DATE_KHR;
+        dx_acquire(sc);
+    }
     *idx = sc->next;
     sc->next = (sc->next + 1) % sc->count;
     if (sem || fence) {
@@ -356,6 +610,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPrese
     VkResult res = VK_SUCCESS;
     for (uint32_t k = 0; k < pi->swapchainCount; k++) {
         wsi_swapchain *sc = (wsi_swapchain *)(uintptr_t)pi->pSwapchains[k];
+        if (sc->work) {
+            VkResult r1 = dx_present(sc, q, pi, k);
+            uint32_t w1, h1;
+            client_size(sc->hwnd, &w1, &h1);
+            if (r1 == VK_SUCCESS && (w1 != sc->w || h1 != sc->h)) r1 = VK_SUBOPTIMAL_KHR;
+            if (pi->pResults) pi->pResults[k] = r1;
+            if (r1 != VK_SUCCESS) res = r1;
+            continue;
+        }
         VkImage img = sc->img[pi->pImageIndices[k]];
         d_vkResetCommandBuffer(sc->cb, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -406,7 +669,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPrese
     return res;
 }
 
-#include <dxgi.h>
 static VkInstance g_inst;
 static INIT_ONCE g_id_once = INIT_ONCE_STATIC_INIT;
 static UINT g_dx_vendor, g_dx_device;
@@ -795,11 +1057,6 @@ static PFN_vkVoidFunction tlog_fn(VkDevice dev, const char *n)
     return NULL;
 }
 
-typedef struct { unsigned char *cpu; uint64_t size; uint32_t alloc, pq; volatile uint64_t *fence; } host_reg;
-#define MAXHOSTREG 256
-static host_reg g_hreg[MAXHOSTREG];
-static SRWLOCK g_hlock = SRWLOCK_INIT;
-
 __declspec(dllexport) int pvr_vk_host_register(uint32_t allocation, uint32_t paging_queue, volatile uint64_t *paging_fence,
                                                void *cpu, uint64_t size)
 {
@@ -809,6 +1066,8 @@ __declspec(dllexport) int pvr_vk_host_register(uint32_t allocation, uint32_t pag
         if (!g_hreg[i].cpu || g_hreg[i].cpu == cpu) {
             host_reg r = { cpu, size, allocation, paging_queue, paging_fence };
             g_hreg[i] = r;
+            if (g_cap && g_cap->tid == GetCurrentThreadId() && size == g_cap->size && g_cap->n < MAXIMG) g_cap->r[g_cap->n] = r;
+            if (g_cap && g_cap->tid == GetCurrentThreadId() && size == g_cap->size) g_cap->n++;
             ok = 1;
         }
     ReleaseSRWLockExclusive(&g_hlock);
@@ -1124,6 +1383,8 @@ static PFN_vkVoidFunction wsi_fn(const char *n)
     W("vkGetPhysicalDeviceImageFormatProperties2", w_GetPhysicalDeviceImageFormatProperties2)
     W("vkGetPhysicalDeviceImageFormatProperties2KHR", w_GetPhysicalDeviceImageFormatProperties2)
     W("vkCreateDevice", w_CreateDevice)
+    W("vkDestroyDevice", w_DestroyDevice)
+    W("vkDestroyInstance", w_DestroyInstance)
     W("vkEnumerateInstanceExtensionProperties", w_EnumerateInstanceExtensionProperties)
     W("vkEnumerateDeviceExtensionProperties", w_EnumerateDeviceExtensionProperties)
     W("vkCreateWin32SurfaceKHR", w_CreateWin32SurfaceKHR)
@@ -1169,6 +1430,7 @@ void *wsi_get_instance_proc(void *driver_gipa, void *instance, const char *name)
         g_inst = inst;
         g_vgdpa = (PFN_vkGetDeviceProcAddr)g_vgipa(inst, "vkGetDeviceProcAddr");
         v_vkCreateDevice = (PFN_vkCreateDevice)g_vgipa(inst, "vkCreateDevice");
+        v_vkDestroyInstance = (PFN_vkDestroyInstance)g_vgipa(inst, "vkDestroyInstance");
         v_vkEnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)g_vgipa(inst, "vkEnumerateDeviceExtensionProperties");
         i_vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)g_vgipa(inst, "vkGetPhysicalDeviceMemoryProperties");
         i_vkGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)g_vgipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");

@@ -12,7 +12,7 @@ set L=%S%elfload.c %S%os_win.c %S%bionic_shim.c %S%posix_shim.c %S%srvemu.c %S%s
 %C% /Dmain=vkcopy_main /c %S%..\capture\vkcopy.c /Fo:vkcopy_andload.obj || exit /b 1
 %C% /Dmain=vktri_main /c %S%..\capture\vktri.c /Fo:vktri_andload.obj || exit /b 1
 %C% %S%test_vk.c vkfill_andload.obj vkcopy_andload.obj vktri_andload.obj %L% /Fe:test_vk.exe /link /MAP:test_vk.map || exit /b 1
-%C% /LD %S%pvr_vk.c %S%pvr_wsi.c %L% user32.lib gdi32.lib /Fe:pvr_vk.dll /link /MAP:pvr_vk.map || exit /b 1
+%C% /LD %S%pvr_vk.c %S%pvr_wsi.c %L% user32.lib gdi32.lib dxguid.lib /Fe:pvr_vk.dll /link /MAP:pvr_vk.map || exit /b 1
 %C% %S%..\capture\vkfill.c /Fe:vkfill.exe || exit /b 1
 %C% %S%..\capture\vkcopy.c /Fe:vkcopy.exe || exit /b 1
 %C% %S%..\capture\vktri.c /Fe:vktri.exe || exit /b 1

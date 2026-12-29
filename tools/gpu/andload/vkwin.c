@@ -84,8 +84,8 @@ int main(int argc, char **argv)
         VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE };
     VkSwapchainKHR sw;
     CK(vkCreateSwapchainKHR(dev, &swci, NULL, &sw));
-    VkImage img[4];
-    uint32_t nimg = 4;
+    VkImage img[8];
+    uint32_t nimg = 8;
     CK(vkGetSwapchainImagesKHR(dev, sw, &nimg, img));
     printf("window %ux%u, format %d, %u swapchain images\n", ext.width, ext.height, fmt.format, nimg);
 
@@ -96,7 +96,7 @@ int main(int argc, char **argv)
     VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 1, &att, 1, &sub };
     VkRenderPass rp;
     CK(vkCreateRenderPass(dev, &rpci, NULL, &rp));
-    VkFramebuffer fb[4];
+    VkFramebuffer fb[8];
     for (uint32_t i = 0; i < nimg; i++) {
         VkImageViewCreateInfo ivci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img[i], VK_IMAGE_VIEW_TYPE_2D, fmt.format,
             { 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
