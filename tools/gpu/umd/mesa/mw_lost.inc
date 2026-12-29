@@ -1,16 +1,17 @@
 static struct pipe_screen *
 mw_zink_screen(struct sw_winsys *winsys, int *lost)
 {
-   static volatile LONG worked;
    static const char *const shell[] = { "ShellHost.exe", "StartMenuExperienceHost.exe", "ShellExperienceHost.exe",
       "SearchHost.exe", "TextInputHost.exe", "TabTip.exe", "ApplicationFrameHost.exe", "LockApp.exe", "explorer.exe", "dwm.exe" };
    struct pipe_screen *screen = zink_create_screen(winsys, NULL);
-   char path[MAX_PATH], win[MAX_PATH];
+   char path[MAX_PATH], win[MAX_PATH], self[16], seen[16];
+   snprintf(self, sizeof(self), "%lu", GetCurrentProcessId());
    if (screen) {
-      InterlockedExchange(&worked, 1);
+      SetEnvironmentVariableA("MW_GPU_WORKED", self);
       return screen;
    }
-   *lost = worked != 0;
+   DWORD got = GetEnvironmentVariableA("MW_GPU_WORKED", seen, sizeof(seen));
+   *lost = got && got < sizeof(seen) && strcmp(seen, self) == 0;
    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
    UINT w = GetWindowsDirectoryA(win, sizeof(win));
    const char *name = n && n < sizeof(path) ? strrchr(path, '\\') : NULL;
