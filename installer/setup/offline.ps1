@@ -111,7 +111,12 @@ Use-Hive SYSTEM {
     $c = "$h\ControlSet001"
     Set-Dword "$c\Control\TimeZoneInformation" RealTimeIsUniversal 1
     Set-Dword "$c\Control\BitLocker" PreventDeviceEncryption 1
-    if ($have -contains "gpu") { Set-Dword "$c\Control\GraphicsDrivers" DisableAutoAcpiPostDeivce 0 }
+    if ($have -contains "gpu") {
+        Set-Dword "$c\Control\GraphicsDrivers" DisableAutoAcpiPostDeivce 0
+        $e = "$c\Control\Session Manager\Environment"
+        Invoke-Reg add $e /v MESA_GL_VERSION_OVERRIDE /t REG_SZ /d 3.3COMPAT /f
+        Invoke-Reg add $e /v MESA_GLSL_VERSION_OVERRIDE /t REG_SZ /d 330 /f
+    }
     if ($have -contains "cpu") {
         $s = "$c\Services\cpu"
         Set-Dword $s Type 1; Set-Dword $s Start 0; Set-Dword $s ErrorControl 0
