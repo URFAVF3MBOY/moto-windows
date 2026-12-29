@@ -216,6 +216,7 @@ typedef struct _DEVEXT {
 #define DMA_WRITES     2
 #define DMA_VERIFY     4
 #define DMA_VERIFY_WRITES 8
+#define DMA_VERIFY_SMALL 16
 #define DMA_DEFAULT    0
 #define DMA_CUR        0x94
 #define SD_EDMA        (-5)
@@ -409,7 +410,7 @@ static INT32 Transfer(PDEVEXT x, ULONG64 lba, ULONG count, PUCHAR buf, ULONG off
             if (!DescBuild(x, x->Sg, off, count * 512, write ? 3 : x->Granule - 1)) break;
             st = DmaXfer(x, lba, count, buf, x->Sg, off, write);
             if (st == SD_OK && !write && (x->DmaMode & DMA_VERIFY)) st = Verify(x, lba, count, buf);
-            if (st == SD_OK && write && (x->DmaMode & DMA_VERIFY_WRITES)) st = VerifyWrite(x, lba, count, buf);
+            if (st == SD_OK && write && (x->DmaMode & DMA_VERIFY_WRITES) && !((x->DmaMode & DMA_VERIFY_SMALL) && count >= 128)) st = VerifyWrite(x, lba, count, buf);
             if (st == SD_OK) { x->DmaBad = 0; if (g_Log) CNT(4)++; return SD_OK; }
         }
         if (tries && (x->DmaBad = before + 1) >= 4) {
@@ -745,7 +746,7 @@ static VOID ReadMode(PDEVEXT x)
     x->DmaMode = DMA_DEFAULT;
     if (!p) return;
     n = sizeof(ULONG);
-    if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 15;
+    if (StorPortRegistryRead(x, (PUCHAR)"MwDma", 1, MINIPORT_REG_DWORD, p, &n) && n == sizeof(ULONG)) x->DmaMode = *(PULONG)p & 31;
     StorPortFreeRegistryBuffer(x, p);
     Log("sdcard: dma mode %u\n", x->DmaMode);
 }
