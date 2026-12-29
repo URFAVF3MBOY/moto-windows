@@ -321,7 +321,7 @@ static void EvDump()
     const LONG n = s_evN; const LONG64 now = MwUs();
     for (LONG i = n > 64 ? n - 64 : 0; i < n; i++) {
         MwEv *e = &s_ev[i & 63];
-        MwLog("gpu: display event %7d us %c buffer %d: %lld, %lld\n", (LONG)(e->t - now), e->what, e->a, e->b, e->c);
+        MwLog("gpu: display event %7d us %u buffer %d: %lld, %lld\n", (LONG)(e->t - now), e->what, e->a, e->b, e->c);
     }
 }
 static volatile ULONG *MwMapRegs(ULONG64 pa)
@@ -513,7 +513,7 @@ void MwDisplay::ScanThread(PVOID)
             KIRQL q;
             KeRaiseIrql(DISPATCH_LEVEL, &q);
             now = MwUs();
-            if (!drawn) { static LONG64 last; if (last != s_nextValue) { last = s_nextValue; Ev('h', s_next, s_nextFlip, s_nextValue); } }
+            if (!drawn) { static LONG64 last; if (last != s_nextValue) { last = s_nextValue; Ev('h', s_next, s_nextFlip, s_nextValue); } else Ev('H', s_next, MwUs() - s_nextSince, vb - now); }
             bool ok = drawn && MwScanLine() >= height && now < vb + gap - 150;
             if (ok) MwScanSetAddress(s_fbPa[s_next]);
             KeLowerIrql(q);
@@ -527,7 +527,7 @@ void MwDisplay::ScanThread(PVOID)
                 if (!Promote()) KeSetEvent(&s_swapped, 0, FALSE);
                 else if (MwUs() >= tick) { s_early = 1; }
                 swaps++;
-            } else if (drawn) late++;
+            } else if (drawn) { late++; Ev('l', (LONG)(now - vb), MwScanLine(), (LONG64)target - vb); }
             else { held++; if (MwUs() >= tick) s_early = 1; }
             if (s_ready && s_early && InterlockedExchange(&s_reportSwap, 0)) {
                 Ev('e', s_next, s_nextFlip, s_nextValue);
