@@ -142,6 +142,12 @@ typedef enum {
   MbimAtMobileData,
   MbimAtImsConfirm,
   MbimAtRange,
+  MbimAtNetName,
+  MbimAtNetParameters,
+  MbimAtAppName,
+  MbimAtAppParameters,
+  MbimAtAdminName,
+  MbimAtAdminParameters,
   MbimAtCount
 } MBIM_AT_ID;
 

@@ -82,6 +82,10 @@ enum {
 #define STEP_PACKET_TAIL 300U
 #define STEP_SMS_CONFIG_TAIL 400U
 #define STEP_ACCESS 500U
+#define ACCESS_REST                                                           \
+  "protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;"      \
+  "max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=2147352575;"        \
+  "inactive_timer=0\""
 
 enum {
   CpinUnknown = 0,
@@ -171,7 +175,7 @@ static const AT_ENTRY mAt[MbimAtCount] = {
     [MbimAtSignalReport] = {"AT+ECSQ=1", NULL, 5000},
     [MbimAtDataAllow] = {"AT+EDATASIM=1", NULL, 5000},
     [MbimAtDataSim] = {"AT+EIWLPLEN=2", NULL, 5000},
-    [MbimAtDataSettings] = {"AT+ECNCFG=0,0,,0", NULL, 5000},
+    [MbimAtDataSettings] = {"AT+ECNCFG=1,1,1,0", NULL, 5000},
     [MbimAtAttachEvents] = {"AT+EIAREG=1", NULL, 5000},
     [MbimAtRadioOn] = {"AT+EFUN=1", NULL, 30000},
     [MbimAtRadioOff] = {"AT+EFUN=0", NULL, 30000},
@@ -244,6 +248,15 @@ static const AT_ENTRY mAt[MbimAtCount] = {
     [MbimAtMobileData] = {"AT+ECNCFG=1,1,1,0", NULL, 5000},
     [MbimAtImsConfirm] = {"AT+EIMSPDN= \"confirm\", 0, 0", NULL, 5000},
     [MbimAtRange] = {"AT+EIF=%1u, \"ipadd\", 2, \"%2s:%3s/64\", 0", NULL, 5000},
+    [MbimAtNetName] = {"AT+EAPNSET=\"VZWINTERNET\",1,\"\",\"\"", "+EAPNSET", 5000},
+    [MbimAtNetParameters] =
+        {"AT+EAPNSET=\"VZWINTERNET\",2,\"type=default,supl,dun;" ACCESS_REST, "+EAPNSET", 5000},
+    [MbimAtAppName] = {"AT+EAPNSET=\"VZWAPP\",1,\"\",\"\"", "+EAPNSET", 5000},
+    [MbimAtAppParameters] =
+        {"AT+EAPNSET=\"VZWAPP\",2,\"type=cbs;" ACCESS_REST, "+EAPNSET", 5000},
+    [MbimAtAdminName] = {"AT+EAPNSET=\"VZWADMIN\",1,\"\",\"\"", "+EAPNSET", 5000},
+    [MbimAtAdminParameters] =
+        {"AT+EAPNSET=\"VZWADMIN\",2,\"type=fota;" ACCESS_REST, "+EAPNSET", 5000},
 };
 
 static const uint32_t mInitSequence[] = {
@@ -3501,6 +3514,11 @@ static void AccessIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
   OpIssue(C, Next, Id, Args, 5);
 }
 
+#define VERIZON_ENTRIES 6U
+static bool Verizon(const MBIM_CORE *C) {
+  return memcmp(C->Imsi, "311480", 6) == 0;
+}
+
 static bool RunAccess(MBIM_CORE *C, uint32_t Next) {
   MBIM_CORE_OP *Op = &C->Op;
   AT_ARG Args[1];
@@ -3516,7 +3534,7 @@ static bool RunAccess(MBIM_CORE *C, uint32_t Next) {
     OpIssue(C, STEP_ACCESS + 1U, MbimAtAccessLock, Args, 1);
     break;
   case STEP_ACCESS + 1U:
-    OpIssue(C, STEP_ACCESS + 2U, MbimAtAccessClear, NULL, 0);
+    OpIssue(C, STEP_ACCESS + 5U, MbimAtAccessClear, NULL, 0);
     break;
   case STEP_ACCESS + 2U:
     while (Op->Index <= C->Config.MaxSessions &&
@@ -3526,14 +3544,25 @@ static bool RunAccess(MBIM_CORE *C, uint32_t Next) {
     if (Op->Index <= C->Config.MaxSessions) {
       AccessIssue(C, STEP_ACCESS + 3U, MbimAtAccessName, Op->Index);
     } else {
-      OpIssue(C, STEP_ACCESS + 5U, MbimAtImsName, NULL, 0);
+      Op->Index = !Verizon(C) ? VERIZON_ENTRIES
+                  : AccessCount(C, "VZWINTERNET", C->Config.MaxSessions) != 0
+                      ? 2U
+                      : 0U;
+      OpGoto(C, STEP_ACCESS + 7U);
     }
     break;
   case STEP_ACCESS + 5U:
-    OpIssue(C, STEP_ACCESS + 6U, MbimAtImsParameters, NULL, 0);
+    OpIssue(C, STEP_ACCESS + 6U, MbimAtImsName, NULL, 0);
     break;
   case STEP_ACCESS + 6U:
-    OpIssue(C, STEP_ACCESS + 4U, MbimAtAccessLock, Args, 1);
+    OpIssue(C, STEP_ACCESS + 2U, MbimAtImsParameters, NULL, 0);
+    break;
+  case STEP_ACCESS + 7U:
+    if (Op->Index < VERIZON_ENTRIES) {
+      OpIssue(C, STEP_ACCESS + 7U, MbimAtNetName + Op->Index++, NULL, 0);
+    } else {
+      OpIssue(C, STEP_ACCESS + 4U, MbimAtAccessLock, Args, 1);
+    }
     break;
   case STEP_ACCESS + 3U:
     if (AccessEntry(C, Op->Index) != NULL) {
