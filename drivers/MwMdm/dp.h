@@ -9,7 +9,7 @@ __declspec(dllimport) U64 MmGetPhysicalAddress(PVOID p);
 typedef struct { USHORT a; U8 k, w; ULONG v, keep; } DPR;
 #include "dptab.h"
 static volatile U8 *Dp[2], *Rst; static volatile ULONG *Pit, *Bat, *Frg, *Drb; static U64 PitP, BatP, FrgP, DrbP; static volatile U8 *Rb[2 * CH]; static U64 Rp[2 * CH]; static volatile U8 *Sb[SP]; static U64 SbP[SP];
-static ULONG Strange, PitAt, DrbAt, DpOn, DpIn, DpOut, DpLost; static USHORT BatB[BATS], FrgB[BATS]; static ULONG BatW, FrgW, BatR, FrgR, LastF;
+static ULONG Strange, PitAt, DrbAt, DpOn, DpIn, DpOut, DpLost; static U64 Late; static USHORT BatB[BATS], FrgB[BATS]; static ULONG BatW, FrgW, BatR, FrgR, LastF;
 static volatile void *dpmem(ULONG n, U64 *pa) { volatile ULONG *p = MmAllocateContiguousMemorySpecifyCache(n, 0, 0xFFFFFFFFFull, 0, 0); ULONG i; if (!p) return 0; for (i = 0; i < n / 4; i++) p[i] = 0; *pa = MmGetPhysicalAddress((PVOID)p); return p; }
 static void dpfree(void)
 {
@@ -74,7 +74,7 @@ static int dpstart(void)
         else if (!r->w && (r->a == 0x12C || (r->a & 0xF8F) == 0xD04 || r->a == 0x10C) && v & 0x1000000) v = (v & ~0xFF000000u) | hi << 24;
         W(b, r->a, r->k ? (R(b, r->a) & r->keep) | v : v);
     }
-    DpIn = DpOut = DpLost = 0; PitAt = 0; DpOn = 1; V("data block started, steps", i); V("  events", R(Dp[0], 0x400)); return 1;
+    DpIn = DpOut = DpLost = 0; PitAt = 0; Late = 0; DpOn = 1; V("data block started, steps", i); V("  events", R(Dp[0], 0x400)); return 1;
 }
 static void dpstop(void)
 {
@@ -99,6 +99,7 @@ static int dppoll(void)
     wr = R(Dp[0], 0xC60) & 0x3FFFF; if (wr >= PITS) return 0;
     while (PitAt != wr && n < 256) {
         volatile ULONG *e = Pit + 4 * PitAt; ULONG a = e[0], l = a >> 16, id = (a >> 3 & 0x1FFF) | (e[3] << 5 & 0xE000), i; __dsb(15);
+        if (!a || (!(a & 1) && !e[1])) { U64 now = us(); if (!Late) Late = now; if (now - Late > 1000000) { V("  entry never came", PitAt); V("  number", e[3]); Strange++; } break; } Late = 0;
         if (a & 1) chan = a >> 16 & 0xFF;
         else {
             ULONG f = a >> 2 & 1, k = id < BATS ? (f ? FrgB : BatB)[id] : NOB; if (k == NOB) { V("  strange buffer", id); Strange++; break; }
@@ -108,8 +109,8 @@ static int dppoll(void)
                 want = h[0] >> 4 == 4 ? (ULONG)h[2] << 8 | h[3] : h[0] >> 4 == 6 && l >= 40 ? ((ULONG)h[4] << 8 | h[5]) + 40 : 0; if (want < 20 || want > l) DpLost++; else { DpIn++; Cb.Packet(Cb.Ctx, chan, h, want); } } }
             if (!f) back(0, id); else if (LastF != id) { if (LastF != NOB) back(1, LastF); LastF = id; }
         }
-        PitAt = PitAt + 1 == PITS ? 0 : PitAt + 1; n++;
+        e[0] = e[1] = e[2] = 0; PitAt = PitAt + 1 == PITS ? 0 : PitAt + 1; n++;
     }
-    give(&BatR, 0); give(&FrgR, 1); if (n) { W(Dp[0], 0x460, 0xFFFFFFFF); if (dpwait(0, 0x124, 0x80000000, 0)) W(Dp[0], 0x124, 0x80000000 | n); }
-    return (int)n;
+    __dsb(15); give(&BatR, 0); give(&FrgR, 1); if (n) { W(Dp[0], 0x460, 0xFFFFFFFF); if (dpwait(0, 0x124, 0x80000000, 0)) W(Dp[0], 0x124, 0x80000000 | n); }
+    return n || Late ? (int)n + 1 : 0;
 }
