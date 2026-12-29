@@ -22,6 +22,7 @@ VOID     MwHwDumpTrace(VOID);
 VOID     MwHwProcessRequests(VOID);
 ULONG64  MwHwClockHz(VOID);
 extern volatile LONG64 g_MwStats[16];
+extern ULONG           g_MwClkMaxMhz;
 extern volatile LONG   g_MwFlags;
 extern volatile LONG g_MwAt; extern volatile ULONG64 g_MwAtTime; extern PVOID volatile g_MwWorker;
 #define MW_WORKER_PRIORITY (LOW_REALTIME_PRIORITY + 1)

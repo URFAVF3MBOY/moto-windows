@@ -48,6 +48,7 @@ typedef struct {
     LONG   LastIoctlStatus;
 } MW_DBG;
 static volatile MW_DBG *g_Dbg;
+static PCALLBACK_OBJECT g_Boost;
 #define DBG(f, v)    do { if (g_Dbg) { g_Dbg->f = (v); } } while (0)
 static VOID DevCopy(volatile UCHAR *d, const UCHAR *s, ULONG n) { while (n--) *d++ = *s++; }
 #define DBGINC(f)    do { if (g_Dbg) { g_Dbg->f++; } } while (0)
@@ -226,6 +227,7 @@ static VOID ReadAndReport(PDEVICE_CONTEXT c)
     if (n == 0) {
         return;
     }
+    if (g_Boost) ExNotifyCallback(g_Boost, (PVOID)300, NULL);
     r.Count = (UCHAR)n;
 
     {
@@ -499,6 +501,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     WDF_DRIVER_CONFIG     cfg;
     WDF_OBJECT_ATTRIBUTES attr;
     PHYSICAL_ADDRESS      pa;
+    {
+        UNICODE_STRING    bn = RTL_CONSTANT_STRING(L"\\Callback\\MwBoost");
+        OBJECT_ATTRIBUTES bo;
+        InitializeObjectAttributes(&bo, &bn, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&g_Boost, &bo, TRUE, TRUE))) g_Boost = NULL;
+    }
     pa.QuadPart = DBG_PA;
     g_Dbg = MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (g_Dbg) {

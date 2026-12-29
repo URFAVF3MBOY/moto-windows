@@ -905,7 +905,7 @@ BOOLEAN MwHwKickNull(ULONG TimeoutMs, ULONG *pJob)
 }
 
 static const struct { USHORT Mhz; UCHAR Vosel; } g_Opp[] = {
-    { 390, 0x5C }, { 480, 0x66 }, { 570, 0x67 }, { 660, 0x68 },
+    { 390, 0x5C }, { 480, 0x66 }, { 570, 0x67 }, { 660, 0x68 }, { 720, 0x68 },
 };
 #define CLK_TICK_MS      250
 #define CLK_HOT          800
@@ -914,6 +914,13 @@ static const struct { USHORT Mhz; UCHAR Vosel; } g_Opp[] = {
 static volatile LONG g_ClkMax, g_ClkFixed, g_ClkLimit, g_ClkBusy, g_ClkSwitches, g_ClkHeatDowns, g_ClkRefused;
 static volatile LONG g_ClkHeatAdd;
 #define CLK_DEFAULT_MHZ  660
+ULONG g_MwClkMaxMhz = CLK_DEFAULT_MHZ;
+#define BURST_PAUSE      1000000
+#define BURST_LEN        10000000
+static volatile LONG64 g_LastKick, g_BurstUntil;
+static KEVENT g_ClkWake;
+static PETHREAD g_ClkThread;
+static VOID ClkKick(VOID);
 static LONG ClkAllow(ULONG Mhz);
 static volatile LONG g_ClkVosel = -1;
 #define ECO_TICKS        6
@@ -921,8 +928,6 @@ static volatile LONG g_ClkVosel = -1;
 #define ECO_FULL         90
 static VOID EcoStep(LONG Busy, LONG64 Flips, ULONG64 Now);
 static volatile LONG g_EcoCap = ARRAY_SIZE(g_Opp) - 1, g_EcoUp;
-static KEVENT   g_ClkWake;
-static PETHREAD g_ClkThread;
 static volatile LONG g_ClkExit;
 
 ULONG64 MwHwClockHz(VOID) { return g_Powered ? g_Opp[g_ClkIdx].Mhz * 1000000ull : 0; }
@@ -989,6 +994,13 @@ static BOOLEAN ClkGo(LONG Idx)
     KccbUnlock();
     return ok;
 }
+static VOID ClkKick(VOID)
+{
+    LONG64 now = (LONG64)KeQueryInterruptTime(), was = InterlockedExchange64(&g_LastKick, now);
+    if (now - was < BURST_PAUSE) return;
+    InterlockedExchange64(&g_BurstUntil, now + BURST_LEN);
+    if (g_ClkThread && g_ClkIdx < g_ClkLimit) KeSetEvent(&g_ClkWake, 0, FALSE);
+}
 static VOID EcoStep(LONG Busy, LONG64 Flips, ULONG64 Now)
 {
     static LONG   low = 8, ticks, sum, tryFrom = -1, good;
@@ -1038,7 +1050,7 @@ static VOID ClkThread(PVOID Ctx)
     ULONG64 wasT = 0, hotT = 0, coolT = 0, idleT = 0, tempT = 0;
     ULONG lastTemp = 0;
     UNREFERENCED_PARAMETER(Ctx);
-    InterlockedCompareExchange(&g_ClkMax, ClkAllow(CLK_DEFAULT_MHZ), 0);
+    InterlockedCompareExchange(&g_ClkMax, ClkAllow(g_MwClkMaxMhz), 0);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     while (!g_ClkExit) {
         LARGE_INTEGER t;
@@ -1064,8 +1076,9 @@ static VOID ClkThread(PVOID Ctx)
         } else coolT = now;
         if (g_ClkLimit > max) g_ClkLimit = max;
         if (busy >= 20) idleT = now;
-        EcoStep(busy, g_MwStats[MW_STAT_FLIPS], now);
-        want = g_ClkFixed || busy >= 45 || InterlockedExchange(&g_EcoUp, 0) ? g_ClkLimit : now - idleT > 20000000ull ? 0 : min(idx, g_ClkLimit);
+        if (g_MwFlags & 0x10000) EcoStep(busy, g_MwStats[MW_STAT_FLIPS], now);
+        else g_EcoCap = ARRAY_SIZE(g_Opp) - 1;
+        want = g_ClkFixed || busy >= 45 || (LONG64)now < g_BurstUntil || InterlockedExchange(&g_EcoUp, 0) ? g_ClkLimit : now - idleT > 20000000ull ? 0 : min(idx, g_ClkLimit);
         if (!g_ClkFixed && want > g_EcoCap) want = g_EcoCap;
         if (want != idx && g_Powered) ClkGo(want);
         t.QuadPart = -10000ll * CLK_TICK_MS;
@@ -1259,6 +1272,7 @@ BOOLEAN MwHwKickUser(PVOID *pCtx, ULONG Type, PVOID MemCtx, const VOID *Static, 
         return FALSE;
     }
     if (StaticSize > (cmp ? sizeof(RGXFWIF_STATIC_COMPUTECONTEXT_STATE) : 256u)) return FALSE;
+    ClkKick();
     KccbLock();
     if (!c) {
         c = (MW_CMPCTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), TAG);
@@ -1763,6 +1777,7 @@ BOOLEAN MwHwKickRender(PVOID *pCtx, PVOID MemCtx, const VOID *Static, ULONG Stat
     BOOLEAN ok;
 
     if (!g_FwRunning) return FALSE;
+    ClkKick();
     MemCtxRenew(m);
     if (!m || !m->FwCtx || m->Gen != (ULONG)g_FwGen) { Log("gpu: render kick without a GPU address space\n"); return FALSE; }
     if (JobSize < sizeof(*j) || (ULONG64)sizeof(*j) + j->TaSize + j->D3Size + j->PrSize > JobSize ||

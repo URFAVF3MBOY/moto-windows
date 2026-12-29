@@ -186,6 +186,8 @@ static void MwCopyRows(PUCHAR dst, SIZE_T dstPitch, const UCHAR *src, SIZE_T src
     if (n > 1) KeWaitForSingleObject(&s_band.Done, Executive, KernelMode, FALSE, NULL);
 }
 
+static PCALLBACK_OBJECT s_boost;
+
 NTSTATUS MwDisplay::Start(CosKmAdapter *a, ULONG *sources, ULONG *children)
 {
     s_adapter = a;
@@ -215,6 +217,12 @@ NTSTATUS MwDisplay::Start(CosKmAdapter *a, ULONG *sources, ULONG *children)
     KeInitializeEvent(&s_wake, SynchronizationEvent, FALSE);
     ExInitializeFastMutex(&s_copyLock);
     KeInitializeDpc(&s_flipDpc, FlipDpc, NULL);
+    if (!s_boost) {
+        UNICODE_STRING bn = RTL_CONSTANT_STRING(L"\\Callback\\MwBoost");
+        OBJECT_ATTRIBUTES bo;
+        InitializeObjectAttributes(&bo, &bn, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&s_boost, &bo, TRUE, TRUE))) s_boost = NULL;
+    }
     s_stop = 0;
     MwBandStart();
     HANDLE h;
@@ -1452,10 +1460,21 @@ NTSTATUS APIENTRY MwDdiSetVidPnSourceVisibility(IN_CONST_HANDLE h, IN_CONST_PDXG
     return STATUS_SUCCESS;
 }
 
+static void MwBoost(LONG64 q)
+{
+    static LONG64 last, f; static ULONG n;
+    if (!f) { LARGE_INTEGER x; KeQueryPerformanceCounter(&x); f = x.QuadPart; }
+    const LONG64 d = q - last; last = q;
+    if (d * 1000 > f * 150) n = 0;
+    if (++n == 2) { if (d * 1000 < f * 60) { if (s_boost) ExNotifyCallback(s_boost, (PVOID)600, NULL); } else n = 1; }
+    if (n > 1000) n = 1000;
+}
+
 static void MwFlip(CosKmdAllocation *al, UINT segment, LONG64 address, LONG64 report)
 {
     LONG64 q = KeQueryPerformanceCounter(NULL).QuadPart;
     MwStatAdd(MW_STAT_FLIPS, 1);
+    MwBoost(q);
     MwStatAdd(MW_STAT_FLIP_PHASE, q - MwDisplay::s_tickQpc);
     MwDisplay::s_flipQpc = q;
     MwDisplay::s_pendingAlloc = al;

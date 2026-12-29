@@ -34,6 +34,7 @@ DXGKDDI_UPDATEMONITORLINKINFO MwDdiUpdateMonitorLinkInfo;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
 ULONG g_MwWddm24;
+extern "C" ULONG g_MwClkMaxMhz;
 static bool s_mwDisplay;
 }
 #include "CosKmdGlobal.tmh"
@@ -250,6 +251,14 @@ NTSTATUS CosKmdGlobal::DriverEntry(__in IN DRIVER_OBJECT* pDriverObject, __in IN
             valueInfo.Type == REG_DWORD && valueInfo.Data != 0)
         {
             s_mwDisplay = true;
+        }
+        DECLARE_CONST_UNICODE_STRING(mwClkValueName, L"ClkMaxMhz");
+        RtlZeroMemory(&valueInfo, sizeof(valueInfo));
+        if (NT_SUCCESS(ZwQueryValueKey(keyHandle, const_cast<UNICODE_STRING*>(&mwClkValueName),
+                KeyValuePartialInformation, &valueInfo.PartialInfo, sizeof(valueInfo), &resultLength)) &&
+            valueInfo.Type == REG_DWORD && valueInfo.Data >= 390 && valueInfo.Data <= 720)
+        {
+            g_MwClkMaxMhz = valueInfo.Data;
         }
         DECLARE_CONST_UNICODE_STRING(mwWddmValueName, L"MwWddm24");
         RtlZeroMemory(&valueInfo, sizeof(valueInfo));

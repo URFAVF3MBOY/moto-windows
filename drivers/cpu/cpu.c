@@ -59,6 +59,9 @@ static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
 static volatile LONG gCapIx[NDOM];
 static ULONG gStretch = 4000, gStretchMhz = 1500;
+static ULONG gBoostMhz = 1550;
+static volatile LONG64 gBoostUntil;
+static volatile LONG gBoosts;
 static volatile LONG gOwnRuns;
 static volatile LONG gUtil[NDOM];
 static volatile LONG64 gSamples;
@@ -429,6 +432,7 @@ static VOID WriteStatus(VOID)
     PutDword(K, L"OwnRuns", (ULONG)gOwnRuns);
     PutDword(K, L"HeatC", (ULONG)gCpuC);
     PutDword(K, L"LCap", gDom[0].Mhz[gCapIx[0]]);
+    PutDword(K, L"Boosts", (ULONG)gBoosts);
     PutDword(K, L"BCap", gDom[1].Mhz[gCapIx[1]]);
     PutDword(K, L"LUtil", (ULONG)gUtil[0]);
     PutDword(K, L"BUtil", (ULONG)gUtil[1]);
@@ -573,6 +577,33 @@ static VOID HeatCap(VOID)
     }
 }
 
+static VOID NTAPI BoostCb(PVOID Ctx, PVOID Ms, PVOID Unused)
+{
+    LONG64 Until = (LONG64)KeQueryInterruptTime() + (LONG64)min((ULONG_PTR)Ms, 1000) * 10000, Was;
+    UNREFERENCED_PARAMETER(Ctx);
+    UNREFERENCED_PARAMETER(Unused);
+    if (!gOwnRuns || !gBoostMhz) return;
+    do {
+        Was = gBoostUntil;
+        if (Was >= Until) break;
+    } while (InterlockedCompareExchange64(&gBoostUntil, Until, Was) != Was);
+    InterlockedIncrement(&gBoosts);
+    for (ULONG d = 0; d < NDOM; d++) {
+        DOM *D = &gDom[d];
+        ULONG I = PickIndex(D, D->Mhz[D->Count - 1], D->Mhz[gCapIx[d]], gBoostMhz);
+        if (I < (ULONG)D->Index) SetIndex(D, I);
+    }
+}
+
+static VOID BoostInit(VOID)
+{
+    UNICODE_STRING N = RTL_CONSTANT_STRING(L"\\Callback\\MwBoost");
+    OBJECT_ATTRIBUTES Oa;
+    PCALLBACK_OBJECT Cb;
+    InitializeObjectAttributes(&Oa, &N, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&Cb, &Oa, TRUE, TRUE))) ExRegisterCallback(Cb, BoostCb, NULL);
+}
+
 static VOID OwnThread(PVOID Ctx)
 {
     LONG64 HeatAt = 0, Freq = 0;
@@ -582,6 +613,7 @@ static VOID OwnThread(PVOID Ctx)
     UNREFERENCED_PARAMETER(Ctx);
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    BoostInit();
     Wait.QuadPart = -(LONGLONG)gOwnMs * 10000;
     for (;;) {
         ULONG n = 0;
@@ -646,6 +678,7 @@ static VOID OwnThread(PVOID Ctx)
                 if (M > gStretchMhz) M = gStretchMhz;
                 if (Want < M) Want = M;
             }
+            if (Want < gBoostMhz && (LONG64)KeQueryInterruptTime() < gBoostUntil) Want = gBoostMhz;
             I = PickIndex(D, D->Mhz[D->Count - 1], Hi, Want);
             if (I < (ULONG)D->Index || D->Mhz[D->Index] > Hi) {
                 SetIndex(D, I);
@@ -689,6 +722,7 @@ static VOID ReadOwn(HANDLE K)
     ReadParam(K, L"WarmMhz", &gWarmMhz);
     ReadParam(K, L"StretchUs", &gStretch);
     ReadParam(K, L"StretchMhz", &gStretchMhz);
+    ReadParam(K, L"BoostMhz", &gBoostMhz);
     if (Ms >= 5 && Ms <= 1000) gOwnMs = Ms;
     if (Room >= 100 && Room <= 300) gOwnRoom = Room;
     if (Down >= 1 && Down <= 100) gOwnDown = Down;
