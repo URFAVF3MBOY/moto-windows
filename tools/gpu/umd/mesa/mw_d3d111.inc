@@ -329,10 +329,7 @@ mwv_buffer(D3D10DDI_HDEVICE d, const D3D11_1DDI_VIDEO_DECODER_DESC *v, UINT i, D
    b->Usage = D3D10_DDI_USAGE_DYNAMIC;
 }
 
-static void APIENTRY mwv_no_vp_format(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORENUM h, DXGI_FORMAT f, UINT *caps) { *caps = 0; }
-static void APIENTRY mwv_no_vp_caps(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORENUM h, D3D11_1DDI_VIDEO_PROCESSOR_CAPS *c) { memset(c, 0, sizeof *c); }
-
-static HRESULT APIENTRY mwv_vp_enum(void) { return S_OK; }
+#include "mw_vp.inc"
 
 static HRESULT APIENTRY
 mw11_sub_object(D3D10DDI_HDEVICE d, UINT32 id, SIZE_T insize, void *in, SIZE_T outsize, void *out)
@@ -344,10 +341,8 @@ mw11_sub_object(D3D10DDI_HDEVICE d, UINT32 id, SIZE_T insize, void *in, SIZE_T o
    D3D11_1DDI_VIDEODEVICEFUNCS *f = v->Funcs;
    for (unsigned i = 0; i < sizeof(*f) / sizeof(void *); i++)
       ((void **)f)[i] = (void *)mw_no;
-   *(void **)&f->pfnCalcPrivateVideoProcessorEnumSize =
-      *(void **)&f->pfnCalcPrivateVideoProcessorSize = *(void **)&f->pfnCalcPrivateVideoDecoderOutputViewSize =
-      *(void **)&f->pfnCalcPrivateVideoProcessorInputViewSize = *(void **)&f->pfnCalcPrivateVideoProcessorOutputViewSize =
-      *(void **)&f->pfnCalcPrivateCryptoSessionSize = *(void **)&f->pfnCalcPrivateAuthenticatedChannelSize = (void *)mw_size;
+   *(void **)&f->pfnCalcPrivateVideoDecoderOutputViewSize = *(void **)&f->pfnCalcPrivateCryptoSessionSize =
+      *(void **)&f->pfnCalcPrivateAuthenticatedChannelSize = (void *)mw_size;
    f->pfnCalcPrivateVideoDecoderSize = mwv_dec_size;
    f->pfnCreateVideoDecoder = mwv_create;
    f->pfnDestroyVideoDecoder = mwv_destroy;
@@ -355,9 +350,8 @@ mw11_sub_object(D3D10DDI_HDEVICE d, UINT32 id, SIZE_T insize, void *in, SIZE_T o
    f->pfnVideoDecoderBeginFrame = mwv_begin;
    f->pfnVideoDecoderSubmitBuffers = mwv_submit;
    f->pfnVideoDecoderEndFrame = mwv_end;
-   *(void **)&f->pfnDestroyVideoDecoderOutputView = *(void **)&f->pfnDestroyVideoProcessorEnum =
-      *(void **)&f->pfnVideoDecoderGetHandle = (void *)mw_nothing;
-   *(void **)&f->pfnCreateVideoProcessorEnum = (void *)mwv_vp_enum;
+   *(void **)&f->pfnDestroyVideoDecoderOutputView = *(void **)&f->pfnVideoDecoderGetHandle = (void *)mw_nothing;
+   vp_fill(f);
    f->pfnGetVideoDecoderProfileCount = mwv_profiles;
    f->pfnGetVideoDecoderProfile = mwv_profile;
    f->pfnCheckVideoDecoderFormat = mwv_format;
@@ -365,8 +359,6 @@ mw11_sub_object(D3D10DDI_HDEVICE d, UINT32 id, SIZE_T insize, void *in, SIZE_T o
    f->pfnGetVideoDecoderConfig = mwv_config;
    f->pfnGetVideoDecoderBufferTypeCount = mwv_buffers;
    f->pfnGetVideoDecoderBufferInfo = mwv_buffer;
-   f->pfnCheckVideoProcessorFormat = mwv_no_vp_format;
-   f->pfnGetVideoProcessorCaps = mwv_no_vp_caps;
    return S_OK;
 }
 

@@ -385,6 +385,14 @@ jobs:
           $c = Once (Get-Content $st -Raw) "   BOOL vbuffers_changed;" 1 "State.h"
           $c = Once $c "   struct pipe_stream_output_target *so_target;" 1 "State.h"
           Set-Content $st ($c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct l5 *l5;").Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   UINT mw_stride;") + "`nstatic inline bool`nmw_caps11(void)`n{`n   const char *e = getenv(`"MW_D3D111`");`n   return mw_d3d111() && e && !strcmp(e, `"11`");`n}")
+          $zc = "mesa\src\gallium\drivers\zink\zink_compiler.c"
+          $c = (Get-Content $zc -Raw).Replace("`r`n", "`n")
+          $a = "            do_fixup = true;`n      }`n   } else {`n      nir_foreach_variable_with_modes(var_out, producer, nir_var_shader_out)"
+          $c = Once $c $a 1 "zink_compiler.c"
+          Set-Content $zc $c.Replace($a, "            do_fixup = true;`n      }`n      nir_foreach_variable_with_modes(v, consumer, nir_var_shader_in)`n         if (v->data.patch && v->data.driver_location != UINT32_MAX)`n            v->data.driver_location += io.reserved;`n      nir_foreach_variable_with_modes(v, producer, nir_var_shader_out)`n         if (v->data.patch && v->data.driver_location != UINT32_MAX)`n            v->data.driver_location += io.reserved;`n   } else {`n      nir_foreach_variable_with_modes(var_out, producer, nir_var_shader_out)")
+          Copy-Item tools\gpu\umd\mesa\mw_vp.inc, tools\gpu\umd\mesa\mw_zinkvp.h $fe
+          Copy-Item tools\gpu\umd\mesa\mw_zinkvp.h mesa\src\gallium\drivers\zink
+          Add-Content mesa\src\gallium\drivers\zink\zink_blit.c (Get-Content tools\gpu\umd\mesa\mw_zinkvp.inc -Raw)
           $c = Once (Get-Content $st -Raw) "   UINT mw_stride;" 1 "State.h"
           $c = $c.Replace("   UINT mw_stride;", "   UINT mw_stride;`n   struct mw_bc *bc;")
           Set-Content $st ($c + "`n" + (Get-Content tools\gpu\umd\mesa\mw_bcfmt.inc -Raw))

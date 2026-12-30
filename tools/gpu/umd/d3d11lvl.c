@@ -316,6 +316,35 @@ static void t_textures(void)
     check("textures", got, want, 16, 1);
 }
 
+static void t_bc(void)
+{
+    if (skip("bc")) return;
+    static const char s[] = "Texture2D<float4> a : register(t0); Texture2D<float4> b : register(t1); Texture2D<float4> c : register(t2); RWStructuredBuffer<uint> o : register(u0);\n"
+        "uint p(float4 v) { uint4 q = v * 255 + .5; return q.x | q.y << 8 | q.z << 16 | q.w << 24; }\n"
+        "[numthreads(1,1,1)] void main() { o[0] = p(a.Load(int3(1, 1, 0))); o[1] = p(a.Load(int3(5, 6, 0))); o[2] = p(b.Load(int3(2, 2, 0))); o[3] = p(c.Load(int3(3, 3, 0))); }";
+    static const unsigned char b1[32] = { 0x00,0xf8,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0x1f,0,0,0,0,0,0,0 };
+    static const unsigned char b3[16] = { 0x80,0x80,0,0,0,0,0,0, 0xe0,0x07,0,0,0,0,0,0 }, b4[8] = { 0x40,0x40 };
+    const DXGI_FORMAT f[3] = { DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM };
+    const void *data[3] = { b1, b3, b4 };
+    ID3D11ShaderResourceView *v[3] = { 0 }, *none[3] = { 0 };
+    for (int i = 0; i < 3; i++) {
+        const UINT n = i ? 4 : 8;
+        D3D11_TEXTURE2D_DESC d = { n, n, 1, 1, f[i], { 1 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE };
+        D3D11_SUBRESOURCE_DATA sd = { data[i], 16 };
+        ID3D11Texture2D *t = NULL;
+        HRESULT hr = ID3D11Device_CreateTexture2D(D, &d, &sd, &t);
+        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(D, (ID3D11Resource *)t, NULL, &v[i]);
+        if (FAILED(hr)) printf("  format %d: %08lx\n", f[i], hr);
+    }
+    ID3D11DeviceContext_CSSetShaderResources(C, 0, 3, v);
+    ID3D11Buffer *o = out_buf(4);
+    run_cs(s, o, 4, 1);
+    ID3D11DeviceContext_CSSetShaderResources(C, 0, 3, none);
+    UINT got[4], want[4] = { 0xff0000ff, 0xffff0000, 0x8000ff00, 0xff000040 };
+    read_back(o, got, 16);
+    check("bc", got, want, 4, 0);
+}
+
 static ID3D11Texture2D *rt, *rts;
 static ID3D11RenderTargetView *rtv;
 
@@ -491,6 +520,52 @@ static void t_indirect(void)
     check("indirect", got, want, 2, 0);
 }
 
+static void t_video(void)
+{
+    if (skip("video")) return;
+    static BYTE nv[64 * 96];
+    for (int y = 0; y < 96; y++) for (int x = 0; x < 64; x++)
+        nv[y * 64 + x] = y < 64 ? (x < 32 ? 81 : 145) : x & 1 ? (x < 32 ? 240 : 34) : x < 32 ? 90 : 54;
+    ID3D11VideoDevice *vd = NULL; ID3D11VideoContext *vc = NULL;
+    ID3D11VideoProcessorEnumerator *e = NULL; ID3D11VideoProcessor *vp = NULL;
+    ID3D11VideoProcessorInputView *iv = NULL; ID3D11VideoProcessorOutputView *ov = NULL;
+    D3D11_TEXTURE2D_DESC td = { 64, 64, 1, 1, DXGI_FORMAT_NV12, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+    D3D11_SUBRESOURCE_DATA sd = { nv, 64, 0 };
+    ID3D11Texture2D *in = NULL, *out = NULL, *st = NULL;
+    HRESULT h[8] = { 0 };
+    h[0] = ID3D11Device_CreateTexture2D(D, &td, &sd, &in);
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Device_CreateTexture2D(D, &td, NULL, &out);
+    td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device_CreateTexture2D(D, &td, NULL, &st);
+    h[1] = ID3D11Device_QueryInterface(D, &IID_ID3D11VideoDevice, (void **)&vd);
+    h[2] = ID3D11DeviceContext_QueryInterface(C, &IID_ID3D11VideoContext, (void **)&vc);
+    if (!in || !vd || !vc) { printf("  %08lx %08lx %08lx\n", h[0], h[1], h[2]); printf("video      WRONG\n"); bad++; return; }
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = { D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, { 60, 1 }, 64, 64, { 60, 1 }, 64, 64, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL };
+    h[3] = ID3D11VideoDevice_CreateVideoProcessorEnumerator(vd, &cd, &e);
+    if (e) h[4] = ID3D11VideoDevice_CreateVideoProcessor(vd, e, 0, &vp);
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id = { 0, D3D11_VPIV_DIMENSION_TEXTURE2D };
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od = { D3D11_VPOV_DIMENSION_TEXTURE2D };
+    if (e) h[5] = ID3D11VideoDevice_CreateVideoProcessorInputView(vd, (ID3D11Resource *)in, e, &id, &iv);
+    if (e) h[6] = ID3D11VideoDevice_CreateVideoProcessorOutputView(vd, (ID3D11Resource *)out, e, &od, &ov);
+    if (vp && iv && ov) {
+        const RECT to = { 16, 16, 48, 48 };
+        D3D11_VIDEO_PROCESSOR_STREAM s = { TRUE };
+        s.pInputSurface = iv;
+        ID3D11VideoContext_VideoProcessorSetStreamDestRect(vc, vp, 0, TRUE, &to);
+        h[7] = ID3D11VideoContext_VideoProcessorBlt(vc, vp, ov, 0, 1, &s);
+    }
+    printf("  %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    ID3D11DeviceContext_CopyResource(C, (ID3D11Resource *)st, (ID3D11Resource *)out);
+    D3D11_MAPPED_SUBRESOURCE m = { 0 };
+    ID3D11DeviceContext_Map(C, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m);
+    if (!m.pData) { bad++; return; }
+    UINT a = ((UINT *)((BYTE *)m.pData + 24 * m.RowPitch))[20], b = ((UINT *)((BYTE *)m.pData + 40 * m.RowPitch))[44], c = ((UINT *)((BYTE *)m.pData + 4 * m.RowPitch))[4];
+    printf("  %08x %08x %08x\n", a, b, c);
+    UINT got[3] = { (a & 0xfffcfcfc) == 0xfffc0000, (b & 0xfffcfcfc) == 0xff00fc00, c == 0xff000000 }, want[3] = { 1, 1, 1 };
+    check("video", got, want, 3, 0);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -511,7 +586,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (f < D3D_FEATURE_LEVEL_11_0) { printf("level 11 is not offered\n"); return 1; }
-    t_ids(); t_maths(); t_flow(); t_buffers(); t_atomics(); t_append(); t_textures(); t_draw(); t_geometry(); t_tess(); t_indirect();
+    t_ids(); t_maths(); t_flow(); t_buffers(); t_atomics(); t_append(); t_textures(); t_bc(); t_draw(); t_geometry(); t_tess(); t_indirect(); t_video();
     hr = ID3D11Device_GetDeviceRemovedReason(D);
     printf("%d ok, %d wrong, device %08lx\n", good, bad, hr);
     return bad != 0;
