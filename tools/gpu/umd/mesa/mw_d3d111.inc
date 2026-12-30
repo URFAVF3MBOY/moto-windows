@@ -14,10 +14,13 @@ static SIZE_T APIENTRY mw_size(void) { return 64; }
 static HRESULT APIENTRY mw_no(void) { return E_NOTIMPL; }
 static void APIENTRY mw_nothing(void) { }
 
+#include "mw_video.inc"
+
 static void APIENTRY
 mw11_update(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT sub, const D3D10_DDI_BOX *box, const void *p, UINT row,
             UINT depth, UINT flags)
 {
+   if (mw_is_nv12(r)) { mw_nv12_put(d, r, sub, box, p, row); return; }
    mw_t10.pfnResourceUpdateSubresourceUP(d, r, sub, box, p, row, depth);
 }
 
@@ -32,6 +35,7 @@ static void APIENTRY
 mw11_copy_region(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE dst, UINT dsub, UINT x, UINT y, UINT z, D3D10DDI_HRESOURCE src,
                  UINT ssub, const D3D10_DDI_BOX *box, UINT flags)
 {
+   if (mw_is_nv12(dst) && mw_is_nv12(src)) { mw_nv12_copy(d, dst, dsub, x, y, src, ssub, box); return; }
    mw_t10.pfnResourceCopyRegion(d, dst, dsub, x, y, z, src, ssub, box);
 }
 
@@ -80,12 +84,25 @@ static void APIENTRY mw11_relocate(D3D10DDI_HDEVICE d, D3D11_1DDI_DEVICEFUNCS *f
 static SIZE_T APIENTRY
 mw11_res_size(D3D10DDI_HDEVICE d, const D3D11DDIARG_CREATERESOURCE *a)
 {
+   if (a->Format == DXGI_FORMAT_NV12 || a->DecoderBufferType != D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN)
+      return MW_NV_AT + sizeof(struct mw_nv);
    return mw_t10.pfnCalcPrivateResourceSize(d, (const D3D10DDIARG_CREATERESOURCE *)a);
 }
 
 static void APIENTRY
 mw11_res(D3D10DDI_HDEVICE d, const D3D11DDIARG_CREATERESOURCE *a, D3D10DDI_HRESOURCE h, D3D10DDI_HRTRESOURCE rt)
 {
+   if (a->DecoderBufferType != D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN) {
+      struct mw_nv *n = mw_nv_of(h);
+      memset(h.pDrvPrivate, 0, MW_NV_AT + sizeof(*n));
+      CastResource(h)->Format = MW_DECODER_BUFFER;
+      n->size = a->pMipInfoList[0].TexelWidth;
+      n->mem = (uint8_t *)calloc(1, n->size);
+      if (!n->mem)
+         SetError(d, E_OUTOFMEMORY);
+      return;
+   }
+   if (a->Format == DXGI_FORMAT_NV12) { mw_nv12_create(d, a, h, rt); return; }
    mw_t10.pfnCreateResource(d, (const D3D10DDIARG_CREATERESOURCE *)a, h, rt);
 }
 
@@ -101,7 +118,7 @@ mw11_srv(D3D10DDI_HDEVICE d, const D3D11DDIARG_CREATESHADERRESOURCEVIEW *a, D3D1
 {
    D3D10_1DDIARG_CREATESHADERRESOURCEVIEW b;
    memset(&b, 0, sizeof b);
-   b.hDrvResource = a->hDrvResource;
+   b.hDrvResource = mw_is_nv12(a->hDrvResource) && a->Format == DXGI_FORMAT_R8G8_UNORM ? mw_uv(a->hDrvResource) : a->hDrvResource;
    b.Format = a->Format;
    b.ResourceDimension = a->ResourceDimension;
    if (a->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX) {
@@ -315,18 +332,32 @@ mwv_buffer(D3D10DDI_HDEVICE d, const D3D11_1DDI_VIDEO_DECODER_DESC *v, UINT i, D
 static void APIENTRY mwv_no_vp_format(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORENUM h, DXGI_FORMAT f, UINT *caps) { *caps = 0; }
 static void APIENTRY mwv_no_vp_caps(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORENUM h, D3D11_1DDI_VIDEO_PROCESSOR_CAPS *c) { memset(c, 0, sizeof *c); }
 
+static HRESULT APIENTRY mwv_vp_enum(void) { return S_OK; }
+
 static HRESULT APIENTRY
 mw11_sub_object(D3D10DDI_HDEVICE d, UINT32 id, SIZE_T insize, void *in, SIZE_T outsize, void *out)
 {
-   if (id != 2 || !out || outsize < sizeof(D3D11_1DDI_VIDEODEVICEFUNCS))
+   struct video_input { BOOL Relocate; D3D11_1DDI_VIDEODEVICEFUNCS *Funcs; } *v = (struct video_input *)in;
+   mw_log("sub object %u: in %u, out %u", id, (unsigned)insize, (unsigned)outsize);
+   if (id != 2 || !v || insize < sizeof(*v) || !v->Funcs)
       return E_NOTIMPL;
-   D3D11_1DDI_VIDEODEVICEFUNCS *f = (D3D11_1DDI_VIDEODEVICEFUNCS *)out;
+   D3D11_1DDI_VIDEODEVICEFUNCS *f = v->Funcs;
    for (unsigned i = 0; i < sizeof(*f) / sizeof(void *); i++)
       ((void **)f)[i] = (void *)mw_no;
-   *(void **)&f->pfnCalcPrivateVideoDecoderSize = *(void **)&f->pfnCalcPrivateVideoProcessorEnumSize =
+   *(void **)&f->pfnCalcPrivateVideoProcessorEnumSize =
       *(void **)&f->pfnCalcPrivateVideoProcessorSize = *(void **)&f->pfnCalcPrivateVideoDecoderOutputViewSize =
       *(void **)&f->pfnCalcPrivateVideoProcessorInputViewSize = *(void **)&f->pfnCalcPrivateVideoProcessorOutputViewSize =
       *(void **)&f->pfnCalcPrivateCryptoSessionSize = *(void **)&f->pfnCalcPrivateAuthenticatedChannelSize = (void *)mw_size;
+   f->pfnCalcPrivateVideoDecoderSize = mwv_dec_size;
+   f->pfnCreateVideoDecoder = mwv_create;
+   f->pfnDestroyVideoDecoder = mwv_destroy;
+   f->pfnCreateVideoDecoderOutputView = mwv_view_create;
+   f->pfnVideoDecoderBeginFrame = mwv_begin;
+   f->pfnVideoDecoderSubmitBuffers = mwv_submit;
+   f->pfnVideoDecoderEndFrame = mwv_end;
+   *(void **)&f->pfnDestroyVideoDecoderOutputView = *(void **)&f->pfnDestroyVideoProcessorEnum =
+      *(void **)&f->pfnVideoDecoderGetHandle = (void *)mw_nothing;
+   *(void **)&f->pfnCreateVideoProcessorEnum = (void *)mwv_vp_enum;
    f->pfnGetVideoDecoderProfileCount = mwv_profiles;
    f->pfnGetVideoDecoderProfile = mwv_profile;
    f->pfnCheckVideoDecoderFormat = mwv_format;
@@ -421,6 +452,19 @@ mw11_fill(D3D10DDIARG_CREATEDEVICE *c, const D3D10_1DDI_DEVICEFUNCS *t10)
    f->pfnGsSetConstantBuffers = mw11_gs_cbs;
    f->pfnSetRenderTargets = mw11_targets;
    f->pfnFlush = mw11_flush;
+   f->pfnResourceMap = mw11_map;
+   f->pfnResourceUnmap = mw11_unmap;
+   f->pfnDynamicResourceMapDiscard = mw11_map_dyn;
+   f->pfnDynamicResourceUnmap = mw11_unmap_dyn;
+   f->pfnStagingResourceMap = mw11_map_st;
+   f->pfnStagingResourceUnmap = mw11_unmap_st;
+   f->pfnDynamicIABufferMapDiscard = mw11_map_ia;
+   f->pfnDynamicIABufferMapNoOverwrite = mw11_map_iano;
+   f->pfnDynamicIABufferUnmap = mw11_unmap_ia;
+   f->pfnDestroyResource = mw11_destroy;
+   f->pfnResourceCopy = f->pfnResourceConvert = mw11_copy;
+   f->pfnCreateRenderTargetView = mw11_rtv;
+   f->pfnCheckFormatSupport = mw11_format;
    f->pfnRelocateDeviceFuncs = mw11_relocate;
    f->pfnCalcPrivateResourceSize = mw11_res_size;
    f->pfnCreateResource = mw11_res;

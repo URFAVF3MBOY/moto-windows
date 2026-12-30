@@ -390,7 +390,7 @@ jobs:
           $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
           $c = (Get-Content $dv -Raw).Replace("`r`n", "`n")
           $o = "extern `"C`" unsigned mw_umd_flags(void);"
-          $c = (Once $c $o 1 "Device.cpp").Replace($o, (Get-Content tools\gpu\umd\mesa\mw_d3d111.inc -Raw).Replace("`r`n", "`n") + "`n" + $o)
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, (Get-Content tools\gpu\umd\mesa\mw_d3d111.inc -Raw).Replace("`r`n", "`n").Replace("#include `"mw_video.inc`"", (Get-Content tools\gpu\umd\mesa\mw_video.inc -Raw).Replace("`r`n", "`n")) + "`n" + $o)
           $o = "   case D3D10_1_7_DDI_INTERFACE_VERSION:`n#endif`n      break;"
           $c = (Once $c $o 1 "Device.cpp").Replace($o, "   case D3D10_1_7_DDI_INTERFACE_VERSION:`n#endif`n   case D3D11_1_DDI_INTERFACE_VERSION:`n      break;")
           $o = "   D3D10DDI_DEVICEFUNCS *pDeviceFuncs = pCreateData->pDeviceFuncs;"
