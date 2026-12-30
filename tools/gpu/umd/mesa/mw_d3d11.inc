@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "mw_sm5.h"
+#include "util/u_draw.h"
 #include "util/u_inlines.h"
+
+#ifndef MW_LOG_FIRST
+#define MW_LOG_FIRST(n, ...) do { static LONG c; if (InterlockedIncrement(&c) <= (n)) mw_log(__VA_ARGS__); } while (0)
+#endif
 
 enum { L5_VIEWS = 128, L5_UAVS = 64, L5_CBS = 14, L5_AT = 256 };
 
