@@ -54,7 +54,7 @@ static volatile LONG gWant[NDOM], gLo[NDOM], gHi[NDOM];
 static volatile LONG gLowWant[NDOM] = { 0x7fffffff, 0x7fffffff }, gLowLo[NDOM] = { 0x7fffffff, 0x7fffffff };
 static ULONG gGovernor = 1, gGovMs = 50, gHeadroom = 125, gDownSamples = 4;
 static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 2;
-static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
+static ULONG gWarm = 58, gCool = 56, gWarmMhz = 1500;
 static ULONG gHot = 75, gHeatSec = 15;
 static volatile LONG gSlowC;
 static volatile PUCHAR gHeat;
