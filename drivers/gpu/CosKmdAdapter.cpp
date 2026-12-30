@@ -148,7 +148,7 @@ void CosKmAdapter::MwRunPageOps(COSDMABUFINFO *pInfo, UINT Bytes)
                 if (s && sn < dn) dn = sn;
             }
             if (d && (fill || s)) {
-                if (fill) RtlFillMemoryUlong(d, dn & ~(SIZE_T)3, op->Pattern);
+                if (fill) for (SIZE_T i = 0; i < dn / 4; i++) ((ULONG *)d)[i] = op->Pattern;
                 else {
                     KeFlushIoBuffers(sm, TRUE, TRUE);
                     RtlCopyMemory(d, s, dn);
