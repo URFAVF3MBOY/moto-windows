@@ -48,7 +48,8 @@ static void pps(void)
     G.pic_init_qp_minus26 = se(); G.pic_init_qs_minus26 = se(); G.chroma_qp_index_offset = se();
     G.deblocking_filter_control_present_flag = u(1); G.constrained_intra_pred_flag = u(1); G.redundant_pic_cnt_present_flag = u(1);
     G.second_chroma_qp_index_offset = G.chroma_qp_index_offset;
-    if (Pn < 1024 && (P[Pn >> 3] << (Pn & 7) & 0xFF) != 0x80) { G.transform_8x8_mode_flag = u(1); u(1); G.second_chroma_qp_index_offset = se(); }
+    unsigned end = sizeof(Rb) * 8 - 1; while (end && !(P[end >> 3] >> (7 - (end & 7)) & 1)) end--;
+    if (Pn < end) { G.transform_8x8_mode_flag = u(1); u(1); G.second_chroma_qp_index_offset = se(); }
     G.wFrameWidthInMbsMinus1 = S.w1; G.wFrameHeightInMbsMinus1 = S.h1; G.num_ref_frames = S.refs;
     G.chroma_format_idc = 1; G.frame_mbs_only_flag = S.one; G.MbaffFrameFlag = S.mbaff; G.MbsConsecutiveFlag = 1;
     G.log2_max_frame_num_minus4 = S.l2f; G.pic_order_cnt_type = S.poct; G.log2_max_pic_order_cnt_lsb_minus4 = S.l2p;

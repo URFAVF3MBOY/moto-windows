@@ -32,6 +32,7 @@
 - [x] Touchscreen
 - [x] UFS
 - [x] USB (keyboards and mice, no scroll wheel or drives)
+- [ ] Video decoding on the chip (works in tests, browsers do not use it yet)
 - [ ] Vibration
 - [x] Wi-Fi
 - [N/A] Wireless charging
