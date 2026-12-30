@@ -32,7 +32,7 @@
 - [x] Touchscreen
 - [x] UFS
 - [x] USB (keyboards and mice, no scroll wheel or drives)
-- [x] Video decoding on the chip (H.264 in Chromium; YouTube mostly sends other formats, decoded by the processor)
+- [x] Video decoding on the chip (H.264 and VP9 in Chromium; YouTube mostly sends AV1, which the chip can't decode)
 - [ ] Vibration
 - [x] Wi-Fi
 - [N/A] Wireless charging
