@@ -400,6 +400,17 @@ jobs:
           $c = Once (Get-Content $st -Raw) "   BOOL vbuffers_changed;" 1 "State.h"
           $c = Once $c "   struct pipe_stream_output_target *so_target;" 1 "State.h"
           Set-Content $st ($c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct l5 *l5;").Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   UINT mw_stride;") + "`nstatic inline bool`nmw_caps11(void)`n{`n   return !mw_d3d100() && mw_level() == 11;`n}")
+          $c = (Get-Content "$fe\OutputMerger.cpp" -Raw).Replace("`r`n", "`n")
+          $o = "   pBlendState->handle = pipe->create_blend_state(pipe, &state);"
+          $c = (Once $c $o 2 "OutputMerger.cpp").Replace($o, "   state.max_rt = MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT) - 1;`n" + $o)
+          Set-Content "$fe\OutputMerger.cpp" $c -NoNewline
+          $zl = "mesa\src\gallium\drivers\zink\zink_clear.c"
+          $c = (Get-Content $zl -Raw).Replace("`r`n", "`n")
+          $o = "   if (ctx->in_rp) {`n      if (buffers & PIPE_CLEAR_DEPTHSTENCIL && (ctx->zsbuf_unused || ctx->zsbuf_readonly)) {"
+          $c = (Once $c $o 1 "zink_clear.c").Replace($o, "   if (!needs_rp && mw_zs_part_clear(ctx, buffers, depth, stencil)) {`n      buffers &= ~PIPE_CLEAR_DEPTHSTENCIL;`n      if (!buffers)`n         return;`n   }`n`n" + $o)
+          $o = "void`nzink_clear(struct pipe_context *pctx,"
+          $c = (Once $c $o 1 "zink_clear.c").Replace($o, "bool mw_zs_part_clear(struct zink_context *ctx, unsigned bits, double depth, unsigned stencil);`n" + $o)
+          Set-Content $zl $c -NoNewline
           $c = Once (Get-Content $st -Raw) "   struct l5 *l5;" 1 "State.h"
           Set-Content $st ($c.Replace("   struct l5 *l5;", "   struct l5 *l5;`n   struct pipe_framebuffer_state mw_cur;`n   bool mw_ahead;") + "`n" + (Get-Content tools\gpu\umd\mesa\mw_clear.inc -Raw))
           foreach ($r in @(

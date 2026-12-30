@@ -56,3 +56,21 @@ mw_zink_rect(struct pipe_context *pctx, const struct mw_zink_rect *r)
    util_blitter_restore_fb_state(b);
    util_blitter_unset_running_flag(b);
 }
+
+bool mw_zs_part_clear(struct zink_context *ctx, unsigned bits, double depth, unsigned stencil);
+bool
+mw_zs_part_clear(struct zink_context *ctx, unsigned bits, double depth, unsigned stencil)
+{
+   const struct pipe_framebuffer_state *fb = &ctx->fb_state;
+   static const union pipe_color_union none = { 0 };
+   bits &= PIPE_CLEAR_DEPTHSTENCIL;
+   if (!bits || bits == PIPE_CLEAR_DEPTHSTENCIL || !fb->zsbuf || ctx->blitting ||
+       zink_resource(fb->zsbuf->texture)->format != VK_FORMAT_D24_UNORM_S8_UINT)
+      return false;
+   if (!ctx->in_rp && zink_fb_clear_enabled(ctx, PIPE_MAX_COLOR_BUFS))
+      return false;
+   zink_blit_begin(ctx, ZINK_BLIT_SAVE_FS | ZINK_BLIT_SAVE_FS_CONST_BUF);
+   util_blitter_clear(ctx->blitter, fb->width, fb->height, util_framebuffer_get_num_layers(fb), bits, &none, depth, stencil,
+                      fb->zsbuf->texture->nr_samples > 1);
+   return true;
+}
