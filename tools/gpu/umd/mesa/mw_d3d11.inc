@@ -543,6 +543,7 @@ l5_topology(D3D10DDI_HDEVICE d, D3D10_DDI_PRIMITIVE_TOPOLOGY t)
 static void
 l5_launch(D3D10DDI_HDEVICE d, UINT x, UINT y, UINT z, struct pipe_resource *from, UINT off)
 {
+   mw_fb_settle(CastDevice(d));
    Device *dev = CastDevice(d);
    struct l5 *l = l5_of(dev);
    struct l5_shader *sh = l->s[PIPE_SHADER_COMPUTE].sh;
@@ -700,6 +701,7 @@ l5_targets(D3D10DDI_HDEVICE d, const D3D10DDI_HRENDERTARGETVIEW *v, UINT n, UINT
 static void
 l5_uav_clear(D3D10DDI_HDEVICE d, D3D11DDI_HUNORDEREDACCESSVIEW h, const uint32_t val[4], bool fp)
 {
+   mw_fb_settle(CastDevice(d));
    struct pipe_context *pipe = CastDevice(d)->pipe;
    struct l5_uav *u = (struct l5_uav *)h.pDrvPrivate;
    uint32_t out[4] = { val[0], val[0], val[0], val[0] };

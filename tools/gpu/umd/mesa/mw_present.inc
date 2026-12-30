@@ -794,7 +794,7 @@ mw_views_follow(Device *dev, Resource *r)
    }
    ReleaseSRWLockExclusive(&g_mw_views_lock);
    if (fb)
-      pipe->set_framebuffer_state(pipe, &dev->fb);
+      mw_fb_set(dev);
 }
 
 static void (APIENTRY *mw_rtv_orig)(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERENDERTARGETVIEW *, D3D10DDI_HRENDERTARGETVIEW,

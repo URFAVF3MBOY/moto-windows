@@ -400,6 +400,16 @@ jobs:
           $c = Once (Get-Content $st -Raw) "   BOOL vbuffers_changed;" 1 "State.h"
           $c = Once $c "   struct pipe_stream_output_target *so_target;" 1 "State.h"
           Set-Content $st ($c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct l5 *l5;").Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   UINT mw_stride;") + "`nstatic inline bool`nmw_caps11(void)`n{`n   return !mw_d3d100() && mw_level() == 11;`n}")
+          $c = Once (Get-Content $st -Raw) "   struct l5 *l5;" 1 "State.h"
+          Set-Content $st ($c.Replace("   struct l5 *l5;", "   struct l5 *l5;`n   struct pipe_framebuffer_state mw_cur;`n   bool mw_ahead;") + "`n" + (Get-Content tools\gpu\umd\mesa\mw_clear.inc -Raw))
+          foreach ($r in @(
+             @("OutputMerger.cpp", "   pipe->set_framebuffer_state(pipe, &pDevice->fb);", "   mw_fb_bind(pDevice);"),
+             @("OutputMerger.cpp", "   pipe->clear_render_target(pipe,", "   if (mw_clear_bound(CastDevice(hDevice), surface, 0, &clear_color, 0, 0))`n      return;`n   pipe->clear_render_target(pipe,"),
+             @("OutputMerger.cpp", "   pipe->clear_depth_stencil(pipe,", "   if (flags && mw_clear_bound(CastDevice(hDevice), surface, flags, NULL, Depth, Stencil))`n      return;`n   pipe->clear_depth_stencil(pipe,"),
+             @("Draw.cpp", "   update_velems(pDevice);`n`n   if (pDevice->vbuffers_changed) {", "   mw_fb_settle(pDevice);`n   update_velems(pDevice);`n`n   if (pDevice->vbuffers_changed) {"))) {
+             $c = (Get-Content "$fe\$($r[0])" -Raw).Replace("`r`n", "`n")
+             Set-Content "$fe\$($r[0])" (Once $c $r[1] 1 $r[0]).Replace($r[1], $r[2]) -NoNewline
+          }
           $zc = "mesa\src\gallium\drivers\zink\zink_compiler.c"
           $c = (Get-Content $zc -Raw).Replace("`r`n", "`n")
           $a = "            do_fixup = true;`n      }`n   } else {`n      nir_foreach_variable_with_modes(var_out, producer, nir_var_shader_out)"
