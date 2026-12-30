@@ -11,6 +11,8 @@
 #include <vulkan/vulkan.h>
 #include "elfload.h"
 #include "srvemu.h"
+#include "turn_shaders.h"
+#pragma comment(lib, "advapi32.lib")
 
 typedef PFN_vkVoidFunction (*PFN_gipa_t)(VkInstance, const char *);
 static PFN_gipa_t g_vgipa;
@@ -22,7 +24,12 @@ static PFN_vkGetDeviceProcAddr g_vgdpa;
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) \
-    X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkQueueWaitIdle) X(vkGetImageSubresourceLayout)
+    X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkQueueWaitIdle) X(vkGetImageSubresourceLayout) \
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateRenderPass) X(vkDestroyRenderPass) \
+    X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+    X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
+    X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDraw)
 
 #define QLOCKS 16
 static SRWLOCK g_qlock[QLOCKS];
@@ -61,6 +68,7 @@ typedef struct {
     volatile LONG queued, shown, quit, bad;
     LONG acquired;
     UINT interval;
+    struct wsi_turn *turn;
 } wsi_swapchain;
 
 static const char *g_inst_ext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
@@ -309,7 +317,7 @@ static DWORD WINAPI dx_thread(void *p)
             if (sc->quit) return 0;
             WaitForSingleObject(sc->work, INFINITE);
         }
-        VkResult r = d_vkWaitForFences(sc->dev, 1, &sc->done[sc->shown % sc->count], VK_TRUE, 2000000000ull);
+        VkResult r = d_vkWaitForFences(sc->dev, 1, &sc->done[sc->shown % MAXIMG], VK_TRUE, 2000000000ull);
         pl("drawn");
         HRESULT hr = r == VK_SUCCESS && !sc->bad ? IDXGISwapChain1_Present(sc->dsc, sc->interval, 0) : S_OK;
         pl("shown");
@@ -342,26 +350,26 @@ static void dx_close(wsi_swapchain *sc)
     for (int i = 0; i < MAXDXSC; i++) if (g_dxsc[i] == sc) g_dxsc[i] = NULL;
 }
 
-static int dx_image(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci, int i, const host_reg *r, uint32_t pitch)
+static int dx_image(wsi_swapchain *sc, uint32_t w, uint32_t h, VkImageUsageFlags usage, const host_reg *r, uint32_t pitch, VkImage *img, VkDeviceMemory *mem)
 {
     VkExternalMemoryImageCreateInfo ei = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
     VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei };
     ic.imageType = VK_IMAGE_TYPE_2D;
     ic.format = sc->format;
-    ic.extent = (VkExtent3D){ sc->w, sc->h, 1 };
-    ic.mipLevels = 1; ic.arrayLayers = (sc->w & 1) ? 2 : 1;
+    ic.extent = (VkExtent3D){ w, h, 1 };
+    ic.mipLevels = 1; ic.arrayLayers = (w & 1) ? 2 : 1;
     ic.samples = VK_SAMPLE_COUNT_1_BIT;
     ic.tiling = VK_IMAGE_TILING_LINEAR;
-    ic.usage = ci->imageUsage;
+    ic.usage = usage;
     ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkResult v = d_vkCreateImage(sc->dev, &ic, NULL, &sc->img[i]);
-    if (v) { sc->img[i] = VK_NULL_HANDLE; fprintf(stderr, "pvr_vk: linear swapchain image, usage %x: %d\n", (unsigned)ic.usage, v); return 0; }
+    VkResult v = d_vkCreateImage(sc->dev, &ic, NULL, img);
+    if (v) { *img = VK_NULL_HANDLE; fprintf(stderr, "pvr_vk: linear swapchain image, usage %x: %d\n", (unsigned)ic.usage, v); return 0; }
     VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
     VkSubresourceLayout l = { 0 };
-    d_vkGetImageSubresourceLayout(sc->dev, sc->img[i], &sr, &l);
+    d_vkGetImageSubresourceLayout(sc->dev, *img, &sr, &l);
     VkMemoryRequirements mr;
-    d_vkGetImageMemoryRequirements(sc->dev, sc->img[i], &mr);
-    if (l.rowPitch != pitch || l.offset || (!(sc->w & 1) && mr.size > r->size)) {
+    d_vkGetImageMemoryRequirements(sc->dev, *img, &mr);
+    if (l.rowPitch != pitch || l.offset || (!(w & 1) && mr.size > r->size)) {
         fprintf(stderr, "pvr_vk: swapchain image pitch %llu offset %llu size %llu, buffer %u and %llu\n", (unsigned long long)l.rowPitch,
                 (unsigned long long)l.offset, (unsigned long long)mr.size, pitch, (unsigned long long)r->size);
         return 0;
@@ -372,11 +380,178 @@ static int dx_image(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci, int i
     VkImportMemoryFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd };
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi, need,
         (uint32_t)mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
-    v = d_vkAllocateMemory(sc->dev, &ai, NULL, &sc->imgmem[i]);
-    if (v) { sc->imgmem[i] = VK_NULL_HANDLE; srvemu_close(fd); }
-    else v = d_vkBindImageMemory(sc->dev, sc->img[i], sc->imgmem[i], 0);
+    v = d_vkAllocateMemory(sc->dev, &ai, NULL, mem);
+    if (v) { *mem = VK_NULL_HANDLE; srvemu_close(fd); }
+    else v = d_vkBindImageMemory(sc->dev, *img, *mem, 0);
     if (v) fprintf(stderr, "pvr_vk: swapchain buffer import: %d\n", v);
     return v == VK_SUCCESS;
+}
+
+struct wsi_turn {
+    uint32_t w, h;
+    VkImage buf[MAXIMG]; VkDeviceMemory bufmem[MAXIMG]; VkImageView bufview[MAXIMG]; VkFramebuffer fb[MAXIMG];
+    VkImageView view[MAXIMG]; VkDescriptorSet set[MAXIMG];
+    VkSampler smp; VkRenderPass rp; VkDescriptorSetLayout sl; VkPipelineLayout layout; VkPipeline pipe; VkDescriptorPool sets;
+    VkCommandPool pool; VkCommandBuffer cb[MAXIMG];
+};
+
+static int turn_fits(wsi_swapchain *sc)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MW_TURN");
+        DWORD v = 0, n = sizeof(v);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "DirectFlip", RRF_RT_REG_DWORD, NULL, &v, &n)) v = 0;
+        on = e ? atoi(e) : v != 0;
+    }
+    if (!on || (sc->w & 1) || (sc->h & 1)) return 0;
+    MONITORINFOEXA mi = { { sizeof(mi) } };
+    DEVMODEA dm = { 0 };
+    dm.dmSize = sizeof(dm);
+    RECT r = { 0 };
+    POINT p = { 0, 0 };
+    if (!GetMonitorInfoA(MonitorFromWindow(sc->hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi) ||
+        !EnumDisplaySettingsExA(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) || !GetClientRect(sc->hwnd, &r) || !ClientToScreen(sc->hwnd, &p)) return 0;
+    const int fits = (dm.dmDisplayOrientation == DMDO_90 || dm.dmDisplayOrientation == DMDO_270) && dm.dmPelsWidth == sc->w && dm.dmPelsHeight == sc->h && p.x == mi.rcMonitor.left &&
+                     p.y == mi.rcMonitor.top && r.right == mi.rcMonitor.right - mi.rcMonitor.left && r.bottom == mi.rcMonitor.bottom - mi.rcMonitor.top;
+    fprintf(stderr, "pvr_vk: swapchain %ux%u, screen %lux%lu way round %lu, window at %ld,%ld %ldx%ld: %s\n", sc->w, sc->h, dm.dmPelsWidth, dm.dmPelsHeight,
+            dm.dmDisplayOrientation, p.x, p.y, r.right, r.bottom, fits ? "turned here" : "as it is");
+    fflush(stderr);
+    return fits;
+}
+
+static void turn_close(wsi_swapchain *sc)
+{
+    struct wsi_turn *t = sc->turn;
+    if (!t) return;
+    VkDevice d = sc->dev;
+    for (int i = 0; i < MAXIMG; i++) {
+        if (t->fb[i]) d_vkDestroyFramebuffer(d, t->fb[i], NULL);
+        if (t->bufview[i]) d_vkDestroyImageView(d, t->bufview[i], NULL);
+        if (t->view[i]) d_vkDestroyImageView(d, t->view[i], NULL);
+        if (t->buf[i]) d_vkDestroyImage(d, t->buf[i], NULL);
+        if (t->bufmem[i]) d_vkFreeMemory(d, t->bufmem[i], NULL);
+    }
+    if (t->pipe) d_vkDestroyPipeline(d, t->pipe, NULL);
+    if (t->layout) d_vkDestroyPipelineLayout(d, t->layout, NULL);
+    if (t->sets) d_vkDestroyDescriptorPool(d, t->sets, NULL);
+    if (t->sl) d_vkDestroyDescriptorSetLayout(d, t->sl, NULL);
+    if (t->rp) d_vkDestroyRenderPass(d, t->rp, NULL);
+    if (t->smp) d_vkDestroySampler(d, t->smp, NULL);
+    if (t->pool) d_vkDestroyCommandPool(d, t->pool, NULL);
+    free(t);
+    sc->turn = NULL;
+}
+
+static VkImageView turn_view(wsi_swapchain *sc, VkImage img)
+{
+    VkImageView v = VK_NULL_HANDLE;
+    VkImageViewCreateInfo vc = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img, VK_IMAGE_VIEW_TYPE_2D, sc->format, { 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    return d_vkCreateImageView(sc->dev, &vc, NULL, &v) ? VK_NULL_HANDLE : v;
+}
+
+static int turn_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
+{
+    struct wsi_turn *t = sc->turn;
+    VkDevice d = sc->dev;
+    sc->count = ci->minImageCount < 3 ? 3 : ci->minImageCount > MAXIMG ? MAXIMG : ci->minImageCount;
+    VkSamplerCreateInfo sc1 = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    sc1.addressModeU = sc1.addressModeV = sc1.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (d_vkCreateSampler(d, &sc1, NULL, &t->smp)) return 0;
+    VkAttachmentDescription at = { 0, sc->format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL };
+    VkAttachmentReference ar = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sp = { 0 };
+    sp.colorAttachmentCount = 1; sp.pColorAttachments = &ar;
+    VkRenderPassCreateInfo rc = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 1, &at, 1, &sp };
+    if (d_vkCreateRenderPass(d, &rc, NULL, &t->rp)) return 0;
+    VkDescriptorSetLayoutBinding lb = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &t->smp };
+    VkDescriptorSetLayoutCreateInfo lc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &lb };
+    if (d_vkCreateDescriptorSetLayout(d, &lc, NULL, &t->sl)) return 0;
+    VkPipelineLayoutCreateInfo pl1 = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &t->sl };
+    if (d_vkCreatePipelineLayout(d, &pl1, NULL, &t->layout)) return 0;
+    VkShaderModuleCreateInfo vm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(turn_vs), turn_vs };
+    VkShaderModuleCreateInfo pm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(turn_ps), turn_ps };
+    VkShaderModule m[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkResult r = d_vkCreateShaderModule(d, &vm, NULL, &m[0]);
+    if (!r) r = d_vkCreateShaderModule(d, &pm, NULL, &m[1]);
+    if (!r) {
+        VkPipelineShaderStageCreateInfo st[2] = { { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, m[0], "main" },
+                                                  { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, m[1], "main" } };
+        VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+        VkViewport vp = { 0, 0, (float)t->w, (float)t->h, 0, 1 };
+        VkRect2D cut = { { 0, 0 }, { t->w, t->h } };
+        VkPipelineViewportStateCreateInfo vs = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &cut };
+        VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+        rs.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT };
+        VkPipelineColorBlendAttachmentState ba = { 0 };
+        ba.colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo bs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &ba };
+        VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, 2, st, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &bs, NULL, t->layout, t->rp };
+        r = d_vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, NULL, &t->pipe);
+    }
+    for (int i = 0; i < 2; i++) if (m[i]) d_vkDestroyShaderModule(d, m[i], NULL);
+    if (r) { t->pipe = VK_NULL_HANDLE; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAXIMG };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, MAXIMG, 1, &ps };
+    if (d_vkCreateDescriptorPool(d, &dp, NULL, &t->sets)) return 0;
+    VkCommandPoolCreateInfo pc = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0 };
+    if (d_vkCreateCommandPool(d, &pc, NULL, &t->pool)) return 0;
+    for (uint32_t i = 0; i < MAXIMG; i++) {
+        VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, t->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+        if (d_vkAllocateCommandBuffers(d, &ca, &t->cb[i])) return 0;
+        *(void **)t->cb[i] = *(void **)d;
+        if (!(t->bufview[i] = turn_view(sc, t->buf[i]))) return 0;
+        VkFramebufferCreateInfo fc = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, t->rp, 1, &t->bufview[i], t->w, t->h, 1 };
+        if (d_vkCreateFramebuffer(d, &fc, NULL, &t->fb[i])) return 0;
+    }
+    for (uint32_t i = 0; i < sc->count; i++) {
+        VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ic.imageType = VK_IMAGE_TYPE_2D;
+        ic.format = sc->format;
+        ic.extent = (VkExtent3D){ sc->w, sc->h, 1 };
+        ic.mipLevels = 1; ic.arrayLayers = 1;
+        ic.samples = VK_SAMPLE_COUNT_1_BIT;
+        ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ic.usage = ci->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (d_vkCreateImage(d, &ic, NULL, &sc->img[i])) { sc->img[i] = VK_NULL_HANDLE; return 0; }
+        VkMemoryRequirements mr;
+        d_vkGetImageMemoryRequirements(d, sc->img[i], &mr);
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        if (d_vkAllocateMemory(d, &ai, NULL, &sc->imgmem[i])) { sc->imgmem[i] = VK_NULL_HANDLE; return 0; }
+        if (d_vkBindImageMemory(d, sc->img[i], sc->imgmem[i], 0) || !(t->view[i] = turn_view(sc, sc->img[i]))) return 0;
+        VkDescriptorSetAllocateInfo sa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, t->sets, 1, &t->sl };
+        if (d_vkAllocateDescriptorSets(d, &sa, &t->set[i])) return 0;
+        VkDescriptorImageInfo ii = { t->smp, t->view[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet ws = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, t->set[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii };
+        d_vkUpdateDescriptorSets(d, 1, &ws, 0, NULL);
+    }
+    return 1;
+}
+
+static VkCommandBuffer turn_draw(wsi_swapchain *sc, uint32_t i, uint32_t b)
+{
+    struct wsi_turn *t = sc->turn;
+    VkCommandBuffer c = t->cb[b];
+    d_vkResetCommandBuffer(c, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    d_vkBeginCommandBuffer(c, &bi);
+    VkImageMemoryBarrier mb = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sc->img[i], { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    d_vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &mb);
+    VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, t->rp, t->fb[b], { { 0, 0 }, { t->w, t->h } } };
+    d_vkCmdBeginRenderPass(c, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    d_vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, t->pipe);
+    d_vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, t->layout, 0, 1, &t->set[i], 0, NULL);
+    d_vkCmdDraw(c, 3, 1, 0, 0);
+    d_vkCmdEndRenderPass(c);
+    mb.srcAccessMask = 0; mb.dstAccessMask = 0;
+    mb.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; mb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    d_vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &mb);
+    d_vkEndCommandBuffer(c);
+    return c;
 }
 
 static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
@@ -389,7 +564,12 @@ static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
     PFN_D3D11_CREATE_DEVICE cd = md ? (PFN_D3D11_CREATE_DEVICE)GetProcAddress(md, "D3D11CreateDevice") : NULL;
     (void)mg;
     DXGI_SWAP_CHAIN_DESC1 d = { 0 };
-    d.Width = sc->w; d.Height = sc->h;
+    uint32_t w = sc->w, h = sc->h;
+    if (turn_fits(sc) && (sc->turn = calloc(1, sizeof(*sc->turn))) != NULL) {
+        sc->turn->w = w = sc->h; sc->turn->h = h = sc->w;
+        SetEnvironmentVariableA("MW_PANEL", "1");
+    }
+    d.Width = w; d.Height = h;
     d.Format = sc->format == VK_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -401,9 +581,10 @@ static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
     IDXGIDevice1 *gd = NULL;
     IDXGIAdapter *ad = NULL;
     IDXGIFactory2 *f = NULL;
-    const uint32_t pitch = (sc->w * 4 + 7) & ~7u;
-    dx_capture cap = { GetCurrentThreadId(), (((uint64_t)pitch * sc->h + 0xfff) & ~0xfffull) + 0x1000 };
+    const uint32_t pitch = (w * 4 + 7) & ~7u;
+    dx_capture cap = { GetCurrentThreadId(), (((uint64_t)pitch * h + 0xfff) & ~0xfffull) + 0x1000 };
     if (slot >= 0 && cd) hr = cd(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &sc->dx, NULL, &sc->dc);
+    if (sc->turn) SetEnvironmentVariableA("MW_PANEL", NULL);
     if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(sc->dx, &IID_IDXGIDevice1, (void **)&gd);
     if (SUCCEEDED(hr)) { IDXGIDevice1_SetMaximumFrameLatency(gd, 2); hr = IDXGIDevice1_GetAdapter(gd, &ad); }
     if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory2, (void **)&f);
@@ -413,13 +594,18 @@ static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
         AcquireSRWLockExclusive(&g_hlock); g_cap = NULL; ReleaseSRWLockExclusive(&g_hlock);
         IDXGIFactory2_MakeWindowAssociation(f, sc->hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
     }
+    if (SUCCEEDED(hr) && sc->turn) hr = IDXGISwapChain1_SetRotation(sc->dsc, DXGI_MODE_ROTATION_ROTATE90);
     if (f) IDXGIFactory2_Release(f);
     if (ad) IDXGIAdapter_Release(ad);
     if (gd) IDXGIDevice1_Release(gd);
     if (SUCCEEDED(hr) && cap.n == MAXIMG) {
         sc->count = MAXIMG;
         ok = 1;
-        for (int i = 0; i < MAXIMG && ok; i++) ok = dx_image(sc, ci, i, &cap.r[i], pitch);
+        struct wsi_turn *t = sc->turn;
+        for (int i = 0; i < MAXIMG && ok; i++)
+            ok = t ? dx_image(sc, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &cap.r[i], pitch, &t->buf[i], &t->bufmem[i])
+                   : dx_image(sc, w, h, ci->imageUsage, &cap.r[i], pitch, &sc->img[i], &sc->imgmem[i]);
+        if (ok && t) ok = turn_open(sc, ci);
         VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         for (int i = 0; i < MAXIMG && ok; i++) ok = d_vkCreateFence(sc->dev, &fc, NULL, &sc->done[i]) == VK_SUCCESS;
     }
@@ -431,11 +617,13 @@ static int dx_open(wsi_swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
         ok = sc->thread != NULL;
     }
     fprintf(stderr, "pvr_vk: DXGI swapchain %ux%u format %d usage %x mode %d: %08lx, %d buffers -> %s\n", sc->w, sc->h, sc->format,
-            (unsigned)ci->imageUsage, ci->presentMode, (unsigned long)hr, cap.n, ok ? "drawn straight into them" : "copies");
+            (unsigned)ci->imageUsage, ci->presentMode, (unsigned long)hr, cap.n, !ok ? "copies" : sc->turn ? "turned into them" : "drawn straight into them");
+    fflush(stderr);
     if (ok) g_dxsc[slot] = sc;
     else {
         dx_close(sc);
         sc->bad = 0;
+        turn_close(sc);
         for (int i = 0; i < MAXIMG; i++) {
             if (sc->img[i]) d_vkDestroyImage(sc->dev, sc->img[i], NULL);
             if (sc->imgmem[i]) d_vkFreeMemory(sc->dev, sc->imgmem[i], NULL);
@@ -456,13 +644,16 @@ static VkResult dx_present(wsi_swapchain *sc, VkQueue q, const VkPresentInfoKHR 
         fprintf(stderr, "pvr_vk: picture %u presented, %ld was next\n", i, sc->queued % sc->count);
     VkPipelineStageFlags few[8], *stages = few;
     const uint32_t n = k == 0 ? pi->waitSemaphoreCount : 0;
+    const uint32_t b = sc->queued % MAXIMG;
     if (n > 8 && !(stages = malloc(n * sizeof(*stages)))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (uint32_t j = 0; j < n; j++) stages[j] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.waitSemaphoreCount = n;
     si.pWaitSemaphores = pi->pWaitSemaphores;
     si.pWaitDstStageMask = stages;
-    VkFence done = sc->done[sc->queued % sc->count];
+    VkCommandBuffer cb;
+    if (sc->turn) { cb = turn_draw(sc, i, b); si.commandBufferCount = 1; si.pCommandBuffers = &cb; }
+    VkFence done = sc->done[b];
     d_vkResetFences(sc->dev, 1, &done);
     pl("present");
     q_enter(q);
@@ -494,6 +685,7 @@ static void destroy_swapchain(wsi_swapchain *sc)
         CloseHandle(sc->work);
         CloseHandle(sc->moved);
     }
+    turn_close(sc);
     for (uint32_t i = 0; i < sc->count; i++) { d_vkDestroyImage(sc->dev, sc->img[i], NULL); d_vkFreeMemory(sc->dev, sc->imgmem[i], NULL); }
     if (sc->buf) { d_vkDestroyBuffer(sc->dev, sc->buf, NULL); d_vkFreeMemory(sc->dev, sc->bufmem, NULL); }
     if (sc->fence) d_vkDestroyFence(sc->dev, sc->fence, NULL);
