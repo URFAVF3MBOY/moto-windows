@@ -3,6 +3,8 @@
 
 static D3D10_1DDI_DEVICEFUNCS mw_t10;
 DEFINE_GUID(mw_h264_vld_nofgt, 0x1b81be68, 0xa0c7, 0x11d3, 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5);
+DEFINE_GUID(mw_vp9_vld, 0x463707f8, 0xa1d0, 0x4585, 0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e);
+static inline bool mwv_known(const GUID *g) { return IsEqualGUID(*g, mw_h264_vld_nofgt) || IsEqualGUID(*g, mw_vp9_vld); }
 
 static bool
 mw_is_111(UINT Interface)
@@ -273,20 +275,20 @@ mw11_clear_view(D3D10DDI_HDEVICE d, D3D11DDI_HANDLETYPE type, void *view, const 
    }
 }
 
-static void APIENTRY mwv_profiles(D3D10DDI_HDEVICE d, UINT *n) { *n = 1; }
-static void APIENTRY mwv_profile(D3D10DDI_HDEVICE d, UINT i, GUID *g) { *g = mw_h264_vld_nofgt; }
+static void APIENTRY mwv_profiles(D3D10DDI_HDEVICE d, UINT *n) { *n = 2; }
+static void APIENTRY mwv_profile(D3D10DDI_HDEVICE d, UINT i, GUID *g) { *g = i ? mw_vp9_vld : mw_h264_vld_nofgt; }
 
 static bool
 mwv_ok(const D3D11_1DDI_VIDEO_DECODER_DESC *v)
 {
-   return IsEqualGUID(v->Guid, mw_h264_vld_nofgt) && v->OutputFormat == DXGI_FORMAT_NV12 && v->SampleWidth >= 64 &&
+   return mwv_known(&v->Guid) && v->OutputFormat == DXGI_FORMAT_NV12 && v->SampleWidth >= 64 &&
           v->SampleHeight >= 64 && v->SampleWidth <= 1920 && v->SampleHeight <= 1088;
 }
 
 static void APIENTRY
 mwv_format(D3D10DDI_HDEVICE d, const GUID *g, DXGI_FORMAT f, BOOL *yes)
 {
-   *yes = IsEqualGUID(*g, mw_h264_vld_nofgt) && f == DXGI_FORMAT_NV12;
+   *yes = mwv_known(g) && f == DXGI_FORMAT_NV12;
 }
 
 static void APIENTRY
@@ -301,7 +303,7 @@ mwv_config(D3D10DDI_HDEVICE d, const D3D11_1DDI_VIDEO_DECODER_DESC *v, UINT i, D
    static const GUID none = { 0x1b81bed0, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
    memset(c, 0, sizeof *c);
    c->guidConfigBitstreamEncryption = c->guidConfigMBcontrolEncryption = c->guidConfigResidDiffEncryption = none;
-   c->ConfigBitstreamRaw = 2;
+   c->ConfigBitstreamRaw = IsEqualGUID(v->Guid, mw_vp9_vld) ? 1 : 2;
    c->ConfigMinRenderTargetBuffCount = 4;
 }
 

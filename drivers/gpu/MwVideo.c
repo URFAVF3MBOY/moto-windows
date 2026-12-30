@@ -154,7 +154,7 @@ static BOOLEAN Fetch(ULONG mb, ULONG pin, ULONG *w, ULONG n)
 typedef struct {
     BOOLEAN Used, Made, Header;
     HANDLE  Pid;
-    ULONG   Width, Height, Vsi, Fbs, BufW, BufH;
+    ULONG   Codec, Width, Height, Vsi, Fbs, BufW, BufH;
     PUCHAR  Shm;
     BUF     Bits, Fb[MAX_FB], Work[MAX_WORK];
     BOOLEAN Busy[MAX_FB];
@@ -219,7 +219,7 @@ static VOID Serve(ULONG *m)
     } else if (id == 0xC006) {
         m[0] = 0xD006; m[2] = 0; Tx(m, 0x40);
     } else if (id == 0xC009) {
-        m[0] = 0xD008; m[2] = type == 1 ? 0 : (ULONG)-1; Tx(m, 0x20);
+        m[0] = 0xD008; m[2] = s && type == s->Codec ? 0 : (ULONG)-1; Tx(m, 0x20);
     } else if (id >= 0xC001 && id <= 0xC004) {
         m[0] = id + 0x1000; if (m[0] & 1) m[2] = 0; Tx(m, 0x20);
     } else if (id == 0xC007) { m[0] = 0xD007; m[2] = 0; Tx(m, 0x20); }
@@ -415,6 +415,7 @@ static NTSTATUS Open(MW_ESC_VIDEO *e)
 {
     ULONG i, m[16];
     SESSION *s;
+    if (e->HeaderSize && e->HeaderSize != 5) return STATUS_NOT_SUPPORTED;
     if (e->Width < 64 || e->Height < 64 || e->Width > 1920 || e->Height > 1088) return STATUS_NOT_SUPPORTED;
     for (i = 0; i < SESSIONS && g_S[i]; i++) ;
     if (i == SESSIONS) return STATUS_TOO_MANY_SESSIONS;
@@ -422,6 +423,7 @@ static NTSTATUS Open(MW_ESC_VIDEO *e)
     s = (SESSION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), TAG);
     if (!s) return STATUS_NO_MEMORY;
     g_S[i] = s;
+    s->Codec = e->HeaderSize ? e->HeaderSize : 1;
     s->Used = TRUE; s->Pid = PsGetCurrentProcessId(); s->Width = e->Width; s->Height = e->Height;
     if (!BufMake(&s->Bits, 2, BITS_IOVA(i), BITS_SIZE, MmWriteCombined)) { Close(i); return STATUS_NO_MEMORY; }
     {
@@ -437,8 +439,8 @@ static NTSTATUS Open(MW_ESC_VIDEO *e)
     }
     s->Shm = g_Rsv.Va + SHM_OFF + (s->Vsi - 0xCFF80000);
     if (!Cmd(i, 0xA005, 1, 0, 0, 0x40, 0xB005) || !Cmd(i, 0xA005, 0, 0, 0, 0x40, 0xB005)) { Close(i); return STATUS_DEVICE_NOT_READY; }
-    e->Session = i + 1;
-    Log("video: session %u, %ux%u, process %llu\n", i, e->Width, e->Height, (ULONG64)(ULONG_PTR)s->Pid);
+    e->Session = i + 1; e->Error = e->HeaderSize;
+    Log("video: session %u, codec %u, %ux%u, process %llu\n", i, s->Codec, e->Width, e->Height, (ULONG64)(ULONG_PTR)s->Pid);
     return STATUS_SUCCESS;
 }
 
@@ -487,8 +489,10 @@ static NTSTATUS Decode(MW_ESC_VIDEO *e)
             return STATUS_NOT_SUPPORTED;
         for (k = 0; k < s->Fbs; k++) if (!s->Fb[k].Used && !BufMake(&s->Fb[k], 3, FB_IOVA(i, k), size + 0x1000, MmCached)) return STATUS_NO_MEMORY;
         if (!Cmd(i, 0xA005, 0, 0, 0, 0x40, 0xB005) || !Cmd(i, 0xA005, 7, 9, 0, 0x40, 0xB005) || !Cmd(i, 0xA005, 9, 0, 0, 0x40, 0xB005) || !Cmd(i, 0xA005, 10, 32, 0, 0x40, 0xB005)) return STATUS_DEVICE_NOT_READY;
-        if (!Feed(i, e->HeaderSize, 0)) return STATUS_DEVICE_NOT_READY;
-        s->Busy[0] = TRUE;
+        if (s->Codec == 1) {
+            if (!Feed(i, e->HeaderSize, 0)) return STATUS_DEVICE_NOT_READY;
+            s->Busy[0] = TRUE;
+        }
         RtlCopyMemory(s->Bits.Va + e->HeaderSize, save, sizeof save);
         s->Header = TRUE;
         Returned(s);

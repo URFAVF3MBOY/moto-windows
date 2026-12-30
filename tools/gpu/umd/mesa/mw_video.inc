@@ -365,6 +365,8 @@ mwv_pps(uint8_t *to, unsigned id, const struct mwv_pic *p, const struct mwv_qm *
 #define MWV_HEAD 0x2000u
 struct mwv_dec {
    unsigned w, h, session, n, pictures, bad, us, copy_us;
+   bool vp9, fresh;
+   struct { UCHAR curr, profile; USHORT bits; UINT w, h; UCHAR luma8, chroma8; } v9;
    uint8_t *bits;
    uint8_t *out;
    Resource *target;
@@ -388,10 +390,18 @@ mwv_open(struct mwv_dec *v)
    memset(&e, 0, sizeof e);
    e.Width = v->w;
    e.Height = v->h;
-   const int s = mwv_call(&e, 1);
+   e.HeaderSize = v->vp9 ? 5 : 0;
+   int s = mwv_call(&e, 1);
    v->session = s ? 0 : e.Session;
    v->nsps = v->npps = 0;
-   mw_log("video: decoder %ux%u: session %u, %x", v->w, v->h, v->session, s);
+   v->fresh = true;
+   if (!s && e.Error != e.HeaderSize) {
+      e.Session = v->session;
+      mwv_call(&e, 3);
+      v->session = 0;
+      s = -1;
+   }
+   mw_log("video: %s decoder %ux%u: session %u, %x", v->vp9 ? "VP9" : "H.264", v->w, v->h, v->session, s);
    return s;
 }
 
@@ -411,8 +421,9 @@ mwv_create(D3D10DDI_HDEVICE d, const D3D11_1DDIARG_CREATEVIDEODECODER *a, D3D11_
 {
    struct mwv_dec *v = (struct mwv_dec *)h.pDrvPrivate;
    memset(v, 0, sizeof *v);
-   if (!IsEqualGUID(a->Desc.Guid, mw_h264_vld_nofgt) || a->Desc.OutputFormat != DXGI_FORMAT_NV12)
+   if (!mwv_known(&a->Desc.Guid) || a->Desc.OutputFormat != DXGI_FORMAT_NV12)
       return E_INVALIDARG;
+   v->vp9 = IsEqualGUID(a->Desc.Guid, mw_vp9_vld);
    v->w = (a->Desc.SampleWidth + 1) & ~1u;
    v->h = (a->Desc.SampleHeight + 1) & ~1u;
    v->bits = (uint8_t *)malloc(MWV_HEAD + MWV_BITS);
@@ -469,6 +480,12 @@ mwv_add(struct mwv_dec *v, const uint8_t *p, unsigned n)
 {
    uint8_t *to = v->bits + MWV_HEAD + v->n;
    if (n < 8 || v->n + n + 4 > MWV_BITS) return;
+   if (v->vp9) {
+      while (n > 8 && p[0] <= 1) { p++; n--; }
+      memcpy(to, p, n);
+      v->n += n;
+      return;
+   }
    const unsigned sc = !p[0] && !p[1] ? (p[2] == 1 ? 3 : !p[2] && p[3] == 1 ? 4 : 0) : 0;
    if (!sc) { to[0] = to[1] = 0; to[2] = 1; to += 3; v->n += 3; }
    memcpy(to, p, n);
@@ -504,11 +521,13 @@ mwv_submit(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE h, UINT n, const D3D11_1DDI_VI
       const unsigned size = b[i].DataSize;
       switch (b[i].BufferType) {
       case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS:
-         if (size < sizeof(v->pic)) return E_INVALIDARG;
-         memcpy(&v->pic, p, sizeof(v->pic));
+         if (size < (v->vp9 ? sizeof(v->v9) : sizeof(v->pic))) return E_INVALIDARG;
+         if (v->vp9) memcpy(&v->v9, p, sizeof(v->v9));
+         else memcpy(&v->pic, p, sizeof(v->pic));
          v->has_pic = true;
          break;
       case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX:
+         if (v->vp9) break;
          if (size < sizeof(v->qm)) return E_INVALIDARG;
          memcpy(&v->qm, p, sizeof(v->qm));
          v->has_qm = true;
@@ -527,10 +546,68 @@ mwv_submit(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE h, UINT n, const D3D11_1DDI_VI
    return S_OK;
 }
 
+static void
+mwv_store(D3D10DDI_HDEVICE d, struct mwv_dec *v)
+{
+   const struct mw_nv *t = mw_nv_of(v->htarget);
+   D3D10_DDI_BOX box = { 0, 0, 0, (LONG)MIN2(v->w, t->w), (LONG)MIN2(v->h, t->h), 1 };
+   D3D10_DDI_BOX half = { 0, 0, 0, box.right / 2, box.bottom / 2, 1 };
+   mw_t10.pfnResourceUpdateSubresourceUP(d, v->htarget, v->slice, &box, v->out, v->w, 0);
+   mw_t10.pfnResourceUpdateSubresourceUP(d, mw_uv(v->htarget), v->slice, &half, v->out + (size_t)v->w * v->h, v->w, 0);
+}
+
+static void
+mwv_end_vp9(D3D10DDI_HDEVICE d, struct mwv_dec *v)
+{
+   const unsigned w = (v->v9.w + 1) & ~1u, h = (v->v9.h + 1) & ~1u;
+   const bool key = !(v->v9.bits & 1);
+   int s = 0;
+   v->pictures++;
+   if (!v->has_pic || !v->n || !v->target || v->v9.profile || v->v9.luma8 || v->v9.chroma8 || (!key && (w != v->w || h != v->h))) {
+      if (v->bad++ < 5)
+         mw_log("video: a VP9 frame of a kind that isn't decoded (%ux%u, profile %u, flags %x)", v->v9.w, v->v9.h, v->v9.profile, v->v9.bits);
+      return;
+   }
+   if (w != v->w || h != v->h) {
+      uint8_t *out = (uint8_t *)malloc((size_t)w * h * 3 / 2);
+      if (!out)
+         return;
+      free(v->out);
+      v->out = out;
+      mwv_close(v);
+      v->w = w;
+      v->h = h;
+      s = mwv_open(v);
+   }
+   struct mwv_esc e;
+   memset(&e, 0, sizeof e);
+   e.Session = v->session;
+   e.BitsVa = (ULONG_PTR)(v->bits + MWV_HEAD);
+   e.BitsSize = v->n;
+   e.HeaderSize = v->fresh ? v->n : 0;
+   e.OutVa = (ULONG_PTR)v->out;
+   e.Pitch = v->w;
+   e.OutSize = (size_t)v->w * v->h * 3 / 2;
+   if (!s)
+      s = v->session ? mwv_call(&e, 2) : -1;
+   if ((s || e.Error) && v->bad++ < 20)
+      mw_log("video: VP9 frame %u: %x, error %x", v->pictures, s, e.Error);
+   if (s)
+      return;
+   v->fresh = false;
+   v->us += e.DecodeUs;
+   v->copy_us += e.CopyUs;
+   mwv_store(d, v);
+}
+
 static void APIENTRY
 mwv_end(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE h)
 {
    struct mwv_dec *v = (struct mwv_dec *)h.pDrvPrivate;
+   if (v->vp9) {
+      mwv_end_vp9(d, v);
+      return;
+   }
    uint8_t sps[sizeof(v->sps) * 2], pps[MWV_HEAD - 256];
    const struct mwv_pic *p = &v->pic;
    v->pictures++;
@@ -578,9 +655,5 @@ mwv_end(D3D10DDI_HDEVICE d, D3D11_1DDI_HDECODE h)
    v->nsps = nsps;
    memcpy(v->pps, pps, MIN2(npps, sizeof(v->pps)));
    v->npps = one <= sizeof(v->pps) ? npps : 0;
-   const struct mw_nv *t = mw_nv_of(v->htarget);
-   D3D10_DDI_BOX box = { 0, 0, 0, (LONG)MIN2(v->w, t->w), (LONG)MIN2(v->h, t->h), 1 };
-   D3D10_DDI_BOX half = { 0, 0, 0, box.right / 2, box.bottom / 2, 1 };
-   mw_t10.pfnResourceUpdateSubresourceUP(d, v->htarget, v->slice, &box, v->out, v->w, 0);
-   mw_t10.pfnResourceUpdateSubresourceUP(d, mw_uv(v->htarget), v->slice, &half, v->out + (size_t)v->w * v->h, v->w, 0);
+   mwv_store(d, v);
 }

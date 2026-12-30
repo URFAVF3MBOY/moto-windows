@@ -56,6 +56,84 @@ static void pps(void)
     G.direct_8x8_inference_flag = S.d8; G.ContinuationFlag = 1; G.Reserved16Bits = 3;
 }
 
+static int play9(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11VideoDevice *v, ID3D11VideoDecoder *dec, const GUID *g, int c, char **a)
+{
+    static unsigned char b[0x200000];
+    enum { SLICES = 12 };
+    const unsigned w = atoi(a[2]), h = atoi(a[3]);
+    int map[8]; unsigned n, frames = 0, shown = 0, i, k; double ms = 0;
+    ID3D11VideoContext *vc = NULL; ID3D11Texture2D *t = NULL, *st = NULL; ID3D11VideoDecoderOutputView *view[SLICES] = { 0 };
+    D3D11_TEXTURE2D_DESC d = { w, h, 1, SLICES, DXGI_FORMAT_NV12, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE };
+    ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11VideoContext, (void **)&vc);
+    HRESULT hr = ID3D11Device_CreateTexture2D(dev, &d, NULL, &t);
+    d.ArraySize = 1; d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(hr) || FAILED(hr = ID3D11Device_CreateTexture2D(dev, &d, NULL, &st))) { printf("textures %08lx\n", hr); return 1; }
+    for (i = 0; i < SLICES; i++) {
+        D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC o = { *g, D3D11_VDOV_DIMENSION_TEXTURE2D }; o.Texture2D.ArraySlice = i;
+        if (FAILED(hr = ID3D11VideoDevice_CreateVideoDecoderOutputView(v, (ID3D11Resource *)t, &o, &view[i]))) { printf("view %08lx\n", hr); return 1; }
+    }
+    for (i = 0; i < 8; i++) map[i] = -1;
+    FILE *f = fopen(a[1], "rb"), *o = c > 4 ? fopen(a[4], "wb") : NULL; if (!f) return 1;
+    LARGE_INTEGER q, t0, t1; QueryPerformanceFrequency(&q);
+    while (fread(b, 1, 4, f) == 4) {
+        n = b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+        if (n > sizeof b || fread(b, 1, n, f) != n || !n) break;
+        unsigned sizes[8] = { n }, parts = 1, at = 0, m = b[n - 1];
+        if ((m & 0xe0) == 0xc0) {
+            const unsigned by = (m >> 3 & 3) + 1, cnt = (m & 7) + 1, idx = 2 + by * cnt;
+            if (n >= idx && b[n - idx] == m)
+                for (parts = cnt, i = 0; i < cnt; i++) for (sizes[i] = 0, k = 0; k < by; k++) sizes[i] |= b[n - idx + 1 + i * by + k] << 8 * k;
+        }
+        for (unsigned p = 0; p < parts; at += sizes[p++]) {
+            int slice, show, key, refresh, res, intra = 0;
+            if (!sizes[p] || at + sizes[p] > n) continue;
+            P = b + at; Pn = 0;
+            u(2); k = u(1); k |= u(1) << 1; if (k == 3) u(1);
+            if (u(1)) { slice = map[u(3)]; show = 1; }
+            else {
+                key = !u(1); show = u(1); res = u(1); refresh = 0xff;
+                if (key) { u(24); }
+                else { if (!show) intra = u(1); if (!res) u(2); if (intra) u(24); refresh = u(8); }
+                for (slice = 0; slice < SLICES; slice++) { for (i = 0; i < 8 && map[i] != slice; i++) ; if (i == 8) break; }
+                DXVA_PicParams_VP9 pp; memset(&pp, 0, sizeof pp);
+                pp.CurrPic.bPicEntry = (UCHAR)slice; pp.width = w; pp.height = h; pp.frame_type = !key; pp.show_frame = show; pp.intra_only = intra;
+                pp.error_resilient_mode = res; pp.subsampling_x = pp.subsampling_y = 1; pp.StatusReportFeedbackNumber = ++frames;
+                DXVA_Slice_VPx_Short sl = { 0, sizes[p], 0 };
+                QueryPerformanceCounter(&t0);
+                if (FAILED(hr = ID3D11VideoContext_DecoderBeginFrame(vc, dec, view[slice], 0, NULL))) { printf("begin %08lx\n", hr); return 1; }
+                const struct { D3D11_VIDEO_DECODER_BUFFER_TYPE t; const void *p; unsigned n; } bufs[3] = { { D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &pp, sizeof pp },
+                    { D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &sl, sizeof sl }, { D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, b + at, sizes[p] } };
+                D3D11_VIDEO_DECODER_BUFFER_DESC bd[3] = { 0 };
+                for (i = 0; i < 3; i++) {
+                    UINT size = 0; void *to = NULL;
+                    hr = ID3D11VideoContext_GetDecoderBuffer(vc, dec, bufs[i].t, &size, &to);
+                    if (FAILED(hr) || size < bufs[i].n) { printf("buffer %u: %08lx size %u\n", i, hr, size); return 1; }
+                    memcpy(to, bufs[i].p, bufs[i].n);
+                    ID3D11VideoContext_ReleaseDecoderBuffer(vc, dec, bufs[i].t);
+                    bd[i].BufferType = bufs[i].t; bd[i].DataSize = bufs[i].n;
+                }
+                hr = ID3D11VideoContext_SubmitDecoderBuffers(vc, dec, 3, bd);
+                HRESULT h2 = ID3D11VideoContext_DecoderEndFrame(vc, dec);
+                QueryPerformanceCounter(&t1); ms += (t1.QuadPart - t0.QuadPart) * 1e3 / q.QuadPart;
+                if (FAILED(hr) || FAILED(h2)) { printf("frame %u: submit %08lx end %08lx\n", frames, hr, h2); return 1; }
+                for (i = 0; i < 8; i++) if (refresh >> i & 1) map[i] = slice;
+            }
+            if (!show || slice < 0) continue;
+            shown++;
+            if (o) {
+                D3D11_MAPPED_SUBRESOURCE mp;
+                ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)st, 0, 0, 0, 0, (ID3D11Resource *)t, slice, NULL);
+                if (FAILED(hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &mp))) { printf("map %08lx\n", hr); return 1; }
+                for (i = 0; i < h + h / 2; i++) fwrite((char *)mp.pData + i * mp.RowPitch, 1, w, o);
+                ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
+            }
+        }
+    }
+    if (o) fclose(o);
+    printf("VP9: %u frames, %u shown, %.2f ms each; device %08lx\n", frames, shown, frames ? ms / frames : 0, ID3D11Device_GetDeviceRemovedReason(dev));
+    return 0;
+}
+
 static int play(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11VideoDevice *v, ID3D11VideoDecoder *dec, const GUID *g, int c, char **a)
 {
     static unsigned char b[0x200000];
@@ -185,14 +263,15 @@ int main(int argc, char **argv)
         }
     }
     if (argc > 3) {
-        const GUID g = D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+        const int nine = strstr(argv[1], ".vp9") != NULL;
+        const GUID g = nine ? D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0 : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
         D3D11_VIDEO_DECODER_DESC d = { g, atoi(argv[2]), atoi(argv[3]), DXGI_FORMAT_NV12 };
         D3D11_VIDEO_DECODER_CONFIG cf; ID3D11VideoDecoder *dec = NULL;
         ID3D11VideoDevice_GetVideoDecoderConfig(v, &d, 0, &cf);
         hr = ID3D11VideoDevice_CreateVideoDecoder(v, &d, &cf, &dec);
         printf("decoder %ux%u %08lx\n", d.SampleWidth, d.SampleHeight, hr);
         if (FAILED(hr)) return 3;
-        const int r = play(dev, ctx, v, dec, &g, argc, argv);
+        const int r = (nine ? play9 : play)(dev, ctx, v, dec, &g, argc, argv);
         ID3D11VideoDecoder_Release(dec);
         return r;
     }
