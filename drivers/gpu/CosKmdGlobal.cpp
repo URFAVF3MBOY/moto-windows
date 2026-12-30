@@ -34,6 +34,7 @@ DXGKDDI_UPDATEMONITORLINKINFO MwDdiUpdateMonitorLinkInfo;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
 ULONG g_MwWddm24;
+ULONG g_MwVram;
 extern "C" ULONG g_MwClkMaxMhz;
 static bool s_mwDisplay;
 }
@@ -268,6 +269,15 @@ NTSTATUS CosKmdGlobal::DriverEntry(__in IN DRIVER_OBJECT* pDriverObject, __in IN
         {
             g_MwWddm24 = MwTryStart(valueInfo.Data) ? valueInfo.Data : 0;
             MwLog("gpu: WDDM 2.4 (try %u): %s\n", valueInfo.Data, g_MwWddm24 ? "on" : "off, the last start with it was never confirmed");
+        }
+        DECLARE_CONST_UNICODE_STRING(mwVramValueName, L"VramMb");
+        RtlZeroMemory(&valueInfo, sizeof(valueInfo));
+        if (s_mwDisplay && NT_SUCCESS(ZwQueryValueKey(keyHandle, const_cast<UNICODE_STRING*>(&mwVramValueName),
+                KeyValuePartialInformation, &valueInfo.PartialInfo, sizeof(valueInfo), &resultLength)) &&
+            valueInfo.Type == REG_DWORD && valueInfo.Data >= 32 && valueInfo.Data <= 1024)
+        {
+            g_MwVram = MwTryStartVram(valueInfo.Data) ? valueInfo.Data : 0;
+            MwLog("gpu: %u MB of its own: %s\n", valueInfo.Data, g_MwVram ? "on" : "off, the last start with it was never confirmed");
         }
     }
     MwDisplaySetEnabled(s_mwDisplay);

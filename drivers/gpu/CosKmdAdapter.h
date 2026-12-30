@@ -324,7 +324,6 @@ private:
     BOOLEAN SynchronizeNotifyInterrupt();
     COSDMABUFSUBMISSION * DequeueDmaBuffer(KSPIN_LOCK * pDmaBufQueueLock);
     void EmptyDmaBufferQueue(UINT Node);
-    void ProcessPagingBuffer(COSDMABUFSUBMISSION * pDmaBufSubmission);
     static void HwDmaBufCompletionDpcRoutine(KDPC *, PVOID, PVOID, PVOID);
 
 protected:
@@ -333,6 +332,7 @@ protected:
     static const size_t kPageShift = 12;
 
     static const size_t kApertureSegmentId = 1;
+    static const size_t kVramSegmentId = 2;
 
     ULONG64 MwSegmentToPa(UINT SegmentId, ULONG64 PageAddress, bool *pOk);
     void    MwUpdatePageTable(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate);
@@ -354,6 +354,12 @@ protected:
     ULONG       m_aperturePageCount;
     ULONG      *m_aperturePageTable;
     void        MwInitAperture();
+    PUCHAR      m_vramVa;
+    ULONG64     m_vramPa;
+    SIZE_T      m_vramBytes;
+    void        MwInitVram();
+    void        MwRunPageOps(COSDMABUFINFO *pInfo, UINT Bytes);
+    PUCHAR      MwPageOpMap(const struct MW_PAGE_OP *op, bool dst, SIZE_T done, SIZE_T want, HANDLE context, PMDL *pm, SIZE_T *got);
 
     static const size_t kVideoMemorySegmentId = 2;
 

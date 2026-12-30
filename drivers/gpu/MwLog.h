@@ -11,6 +11,9 @@ class CosKmAdapter;
 extern "C" {
 bool MwTryStart(ULONG value);
 void MwTryWorks(ULONG value);
+bool MwTryStartVram(ULONG value);
+void MwTryWorksVram(ULONG value);
+extern ULONG g_MwVram;
 extern ULONG g_MwWddm24;
 NTSTATUS MwDisplayStart(CosKmAdapter *a, ULONG *sources, ULONG *children);
 void MwDisplayStop();

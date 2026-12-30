@@ -7,7 +7,7 @@
 #include "MwLog.h"
 #include "MwUapi.h"
 
-#define MW_IMPLICIT_SYSMEM_SEGMENT 2
+#define MW_IMPLICIT_SYSMEM_SEGMENT (m_vramBytes ? 3u : 2u)
 
 ULONG64 CosKmAdapter::MwSegmentToPa(UINT SegmentId, ULONG64 PageAddress, bool *pOk)
 {
@@ -16,6 +16,8 @@ ULONG64 CosKmAdapter::MwSegmentToPa(UINT SegmentId, ULONG64 PageAddress, bool *p
         ULONG64 idx = PageAddress;
         if (idx >= (COS_APERTURE_SEGMENT_BASE_ADDRESS >> PAGE_SHIFT)) idx -= (COS_APERTURE_SEGMENT_BASE_ADDRESS >> PAGE_SHIFT);
         if (idx < m_aperturePageCount && m_aperturePageTable[idx]) return (ULONG64)m_aperturePageTable[idx] << PAGE_SHIFT;
+    } else if (SegmentId == kVramSegmentId && m_vramBytes) {
+        if (PageAddress < (m_vramBytes >> PAGE_SHIFT)) return m_vramPa + (PageAddress << PAGE_SHIFT);
     } else if (SegmentId == MW_IMPLICIT_SYSMEM_SEGMENT || SegmentId == 0) {
         return PageAddress << PAGE_SHIFT;
     }

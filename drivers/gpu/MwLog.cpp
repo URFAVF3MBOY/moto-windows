@@ -47,23 +47,26 @@ extern "C" void MwLogInit(void)
     if (g_LogLen > LOG_TEXT) g_LogLen = 0;
 }
 
-static bool TryPut(ULONG value, ULONG state)
+static bool TryPut(ULONG value, ULONG state, ULONG slot = 0)
 {
     if (!g_Log) return false;
-    volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32);
+    volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32 - slot * 16);
     t[1] = value; t[2] = state; t[3] = ~(value ^ state); t[0] = 'YRTM';
     KeMemoryBarrier();
     return true;
 }
-extern "C" bool MwTryStart(ULONG value)
+static bool TryStart(ULONG value, ULONG slot)
 {
     if (!g_Log) return false;
-    volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32);
+    volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32 - slot * 16);
     if (t[0] == 'YRTM' && t[1] == value && t[3] == ~(t[1] ^ t[2])) {
-        if (t[2] == 1 || t[2] == 3) { TryPut(value, 3); return false; }
+        if (t[2] == 1 || t[2] == 3) { TryPut(value, 3, slot); return false; }
     }
-    return TryPut(value, 1);
+    return TryPut(value, 1, slot);
 }
+extern "C" bool MwTryStart(ULONG value) { return TryStart(value, 0); }
+extern "C" bool MwTryStartVram(ULONG value) { return TryStart(value, 1); }
+extern "C" void MwTryWorksVram(ULONG value) { TryPut(value, 2, 1); }
 extern "C" void MwTryWorks(ULONG value) { TryPut(value, 2); }
 
 extern "C" void MwLog(const char *fmt, ...)

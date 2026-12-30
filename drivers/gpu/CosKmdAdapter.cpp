@@ -61,6 +61,8 @@ CosKmAdapter::CosKmAdapter(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPV
     m_aperturePageTable = NULL;
     m_aperturePageCount = 0;
     MwInitAperture();
+    m_vramVa = NULL; m_vramPa = 0; m_vramBytes = 0;
+    MwInitVram();
 
     *MiniportDeviceContext = this;
 }
@@ -69,6 +71,105 @@ CosKmAdapter::~CosKmAdapter()
 {
     if (m_aperturePageTable) ExFreePoolWithTag(m_aperturePageTable, 'COSD');
     m_aperturePageTable = NULL;
+    if (m_vramVa) MmFreeContiguousMemory(m_vramVa);
+    m_vramVa = NULL;
+}
+
+void CosKmAdapter::MwInitVram()
+{
+    if (!g_MwVram) return;
+    PHYSICAL_ADDRESS lo, hi, none;
+    lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFFLL; none.QuadPart = 0;
+    SIZE_T bytes = (SIZE_T)g_MwVram << 20;
+    m_vramVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, none, MmCached);
+    if (!m_vramVa) { MwLog("gpu: no %u MB in one piece\n", g_MwVram); return; }
+    m_vramPa = (ULONG64)MmGetPhysicalAddress(m_vramVa).QuadPart;
+    RtlZeroMemory(m_vramVa, bytes);
+    MwHwCleanRange(m_vramVa, bytes);
+    m_vramBytes = bytes;
+    MwLog("gpu: %u MB of its own at %llx\n", g_MwVram, m_vramPa);
+}
+
+struct MW_PAGE_OP {
+    ULONG   Magic, Op, Pattern, MdlPage;
+    ULONG64 Size;
+    struct { UINT Segment; ULONG64 Address; PMDL Mdl; } End[2];
+};
+#define MW_PAGE_OP_MAGIC 'pgMw'
+
+PUCHAR CosKmAdapter::MwPageOpMap(const MW_PAGE_OP *op, bool dst, SIZE_T done, SIZE_T want, HANDLE context, PMDL *pm, SIZE_T *got)
+{
+    const auto &e = op->End[dst];
+    *pm = NULL; *got = 0;
+    if (want > (1u << 20)) want = 1u << 20;
+    PFN_NUMBER fixed[(1u << 20) / PAGE_SIZE];
+    PPFN_NUMBER pfn = fixed;
+    ULONG pages = (ULONG)((want + PAGE_SIZE - 1) >> PAGE_SHIFT);
+    if ((e.Address + done) & (PAGE_SIZE - 1)) return NULL;
+    if (e.Segment == ~0u) {
+        if (!context || !MwVaPages(((CosKmContext *)context)->MwRoot(), e.Address + done, pages, pfn)) return NULL;
+    } else if (e.Segment == 0) {
+        if (!e.Mdl || op->MdlPage + ((done + want + PAGE_SIZE - 1) >> PAGE_SHIFT) > (MmGetMdlByteCount(e.Mdl) + PAGE_SIZE - 1) >> PAGE_SHIFT) return NULL;
+        for (ULONG i = 0; i < pages; i++) pfn[i] = MmGetMdlPfnArray(e.Mdl)[op->MdlPage + (done >> PAGE_SHIFT) + i];
+    } else {
+        for (ULONG i = 0; i < pages; i++) {
+            bool ok;
+            ULONG64 pa = MwSegmentToPa(e.Segment, ((e.Address + done) >> PAGE_SHIFT) + i, &ok);
+            if (!ok) return NULL;
+            pfn[i] = (PFN_NUMBER)(pa >> PAGE_SHIFT);
+        }
+    }
+    PMDL mdl = IoAllocateMdl(NULL, pages << PAGE_SHIFT, FALSE, FALSE, NULL);
+    if (!mdl) return NULL;
+    RtlCopyMemory(MmGetMdlPfnArray(mdl), pfn, pages * sizeof(PFN_NUMBER));
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    PUCHAR va = (PUCHAR)MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                                      (MM_PAGE_PRIORITY)(HighPagePriority | MdlMappingNoExecute));
+    if (!va) { IoFreeMdl(mdl); return NULL; }
+    *pm = mdl; *got = want;
+    return va;
+}
+
+void CosKmAdapter::MwRunPageOps(COSDMABUFINFO *pInfo, UINT Bytes)
+{
+    static volatile LONG s_n;
+    MW_PAGE_OP *op = (MW_PAGE_OP *)pInfo->m_pDmaBuffer;
+    if (!op) return;
+    for (UINT at = 0; at + sizeof(*op) <= Bytes && op->Magic == MW_PAGE_OP_MAGIC; at += sizeof(*op), op++) {
+        const bool fill = op->Op == DXGK_OPERATION_FILL;
+        SIZE_T done = 0;
+        LONG n = InterlockedIncrement(&s_n);
+        while (done < op->Size) {
+            PMDL dm, sm = NULL;
+            SIZE_T dn, sn = 0;
+            PUCHAR s = NULL, d = MwPageOpMap(op, true, done, (SIZE_T)op->Size - done, pInfo->m_mwContext, &dm, &dn);
+            if (d && !fill) {
+                s = MwPageOpMap(op, false, done, dn, pInfo->m_mwContext, &sm, &sn);
+                if (s && sn < dn) dn = sn;
+            }
+            if (d && (fill || s)) {
+                if (fill) RtlFillMemoryUlong(d, dn & ~(SIZE_T)3, op->Pattern);
+                else {
+                    KeFlushIoBuffers(sm, TRUE, TRUE);
+                    RtlCopyMemory(d, s, dn);
+                }
+                MwHwCleanRange(d, dn);
+            }
+            if (s) MmUnmapLockedPages(s, sm);
+            if (sm) IoFreeMdl(sm);
+            if (d) { MmUnmapLockedPages(d, dm); IoFreeMdl(dm); }
+            if (!d || (!fill && !s)) {
+                m_ErrorHit.m_PagingFailure = 1;
+                MwLog("gpu: a move in graphics memory FAILED at %llx of %llx\n", (ULONG64)done, op->Size);
+                break;
+            }
+            done += dn;
+        }
+        if (n <= 30)
+            MwLog("gpu: %s of %llx bytes: seg %x %llx -> seg %x %llx\n", fill ? "fill" : "move", op->Size, op->End[0].Segment,
+                  op->End[0].Address, op->End[1].Segment, op->End[1].Address);
+        op->Magic = 0;
+    }
 }
 
 void CosKmAdapter::MwInitAperture()
@@ -306,7 +407,7 @@ void CosKmAdapter::DoWork(void)
                 MwRetire(true);
                 MW_AT();
 
-                ProcessPagingBuffer(pDmaBufSubmission);
+                MwRunPageOps(pDmaBufInfo, pDmaBufSubmission->m_EndOffset - pDmaBufSubmission->m_StartOffset);
 
             }
 #if COS_GPUVA_SUPPORT
@@ -552,103 +653,6 @@ CosKmAdapter::EmptyDmaBufferQueue(UINT Node)
     }
 
     KeReleaseSpinLock(&m_dmaBufQueueLock, OldIrql);
-}
-
-void
-CosKmAdapter::ProcessPagingBuffer(
-    COSDMABUFSUBMISSION * pDmaBufSubmission)
-{
-    COSDMABUFINFO * pDmaBufInfo = pDmaBufSubmission->m_pDmaBufInfo;
-
-    NT_ASSERT(0 == (pDmaBufSubmission->m_EndOffset - pDmaBufSubmission->m_StartOffset) % sizeof(DXGKARG_BUILDPAGINGBUFFER));
-
-    DXGKARG_BUILDPAGINGBUFFER * pPagingBuffer = (DXGKARG_BUILDPAGINGBUFFER *)(pDmaBufInfo->m_pDmaBuffer + pDmaBufSubmission->m_StartOffset);
-    DXGKARG_BUILDPAGINGBUFFER * pEndofBuffer = (DXGKARG_BUILDPAGINGBUFFER *)(pDmaBufInfo->m_pDmaBuffer + pDmaBufSubmission->m_EndOffset);
-
-    for (; pPagingBuffer < pEndofBuffer; pPagingBuffer++)
-    {
-        switch (pPagingBuffer->Operation)
-        {
-        case DXGK_OPERATION_FILL:
-        {
-            NT_ASSERT(pPagingBuffer->Fill.Destination.SegmentId == COS_SEGMENT_VIDEO_MEMORY);
-            NT_ASSERT(pPagingBuffer->Fill.FillSize % sizeof(ULONG) == 0);
-
-            ULONG * const startAddress = reinterpret_cast<ULONG*>(
-                (BYTE *)CosKmdGlobal::s_pVideoMemory +
-                pPagingBuffer->Fill.Destination.SegmentAddress.QuadPart);
-            for (ULONG * ptr = startAddress;
-                 ptr != (startAddress + pPagingBuffer->Fill.FillSize / sizeof(ULONG));
-                 ++ptr)
-            {
-                *ptr = pPagingBuffer->Fill.FillPattern;
-            }
-        }
-        break;
-        case DXGK_OPERATION_TRANSFER:
-        {
-
-            PBYTE   pSource, pDestination;
-            MDL *   pMdlToRestore = NULL;
-            CSHORT  savedMdlFlags = 0;
-            PBYTE   pKmAddrToUnmap = NULL;
-
-            if (pPagingBuffer->Transfer.Source.SegmentId == COS_SEGMENT_VIDEO_MEMORY)
-            {
-                pSource = ((BYTE *)CosKmdGlobal::s_pVideoMemory) + pPagingBuffer->Transfer.Source.SegmentAddress.QuadPart;
-            }
-            else
-            {
-                NT_ASSERT(pPagingBuffer->Transfer.Source.SegmentId == 0);
-
-                pMdlToRestore = pPagingBuffer->Transfer.Source.pMdl;
-                savedMdlFlags = pMdlToRestore->MdlFlags;
-
-                pSource = (PBYTE)MmGetSystemAddressForMdlSafe(pPagingBuffer->Transfer.Source.pMdl, HighPagePriority);
-
-                pKmAddrToUnmap = pSource;
-
-                pSource += (pPagingBuffer->Transfer.TransferOffset % pPagingBuffer->Transfer.Source.pMdl->ByteCount);
-            }
-
-            if (pPagingBuffer->Transfer.Destination.SegmentId == COS_SEGMENT_VIDEO_MEMORY)
-            {
-                pDestination = ((BYTE *)CosKmdGlobal::s_pVideoMemory) + pPagingBuffer->Transfer.Destination.SegmentAddress.QuadPart;
-            }
-            else
-            {
-                NT_ASSERT(pPagingBuffer->Transfer.Destination.SegmentId == 0);
-
-                pMdlToRestore = pPagingBuffer->Transfer.Destination.pMdl;
-                savedMdlFlags = pMdlToRestore->MdlFlags;
-
-                pDestination = (PBYTE)MmGetSystemAddressForMdlSafe(pPagingBuffer->Transfer.Destination.pMdl, HighPagePriority);
-
-                pKmAddrToUnmap = pDestination;
-
-                pDestination += (pPagingBuffer->Transfer.TransferOffset % pPagingBuffer->Transfer.Destination.pMdl->ByteCount);
-            }
-
-            if (pSource && pDestination)
-            {
-                RtlCopyMemory(pDestination, pSource, pPagingBuffer->Transfer.TransferSize);
-            }
-            else
-            {
-                m_ErrorHit.m_PagingFailure = 1;
-            }
-
-            if ((0 == (savedMdlFlags & MDL_MAPPED_TO_SYSTEM_VA)) && pKmAddrToUnmap)
-            {
-                MmUnmapLockedPages(pKmAddrToUnmap, pMdlToRestore);
-            }
-        }
-        break;
-
-        default:
-            NT_ASSERT(false);
-        }
-    }
 }
 
 void
@@ -987,55 +991,54 @@ CosKmAdapter::BuildPagingBuffer(
 
     break;
 
-    case DXGK_OPERATION_FILL:
-    {
-        CosKmdAllocation * pCosKmdAllocation = (CosKmdAllocation *)pArgs->Fill.hAllocation;
-        pCosKmdAllocation;
-
-        COS_LOG_TRACE(
-            "Filling DMA buffer. (Destination.SegmentAddress=0x%I64x, FillPattern=0x%lx, FillSize=%Id)",
-            pArgs->Fill.Destination.SegmentAddress.QuadPart,
-            pArgs->Fill.FillPattern,
-            pArgs->Fill.FillSize);
-
-        if (pArgs->DmaSize < sizeof(DXGKARG_BUILDPAGINGBUFFER))
-        {
-            COS_LOG_ERROR(
-                "DXGK_OPERATION_FILL: DMA buffer size is too small. (pArgs->DmaSize=%d, sizeof(DXGKARG_BUILDPAGINGBUFFER)=%d)",
-                pArgs->DmaSize,
-                sizeof(DXGKARG_BUILDPAGINGBUFFER));
-            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-        }
-        else
-        {
-            *((DXGKARG_BUILDPAGINGBUFFER *)pArgs->pDmaBuffer) = *pArgs;
-
-            pDmaBufPos += sizeof(DXGKARG_BUILDPAGINGBUFFER);
-        }
-    }
-    break;
-
     case DXGK_OPERATION_DISCARD_CONTENT:
-    {
-    }
-    break;
+        break;
 
+    case DXGK_OPERATION_FILL:
     case DXGK_OPERATION_TRANSFER:
+    case DXGK_OPERATION_VIRTUAL_FILL:
+    case DXGK_OPERATION_VIRTUAL_TRANSFER:
     {
-        if (pArgs->DmaSize < sizeof(DXGKARG_BUILDPAGINGBUFFER))
+        MW_PAGE_OP op = {};
+        if (pArgs->DmaSize < sizeof(op)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        op.Magic = MW_PAGE_OP_MAGIC;
+        op.Op = DXGK_OPERATION_TRANSFER;
+        if (pArgs->Operation == DXGK_OPERATION_FILL)
         {
-            COS_LOG_ERROR(
-                "DXGK_OPERATION_TRANSFER: DMA buffer is too small. (pArgs->DmaSize=%d, sizeof(DXGKARG_BUILDPAGINGBUFFER)=%d)",
-                pArgs->DmaSize,
-                sizeof(DXGKARG_BUILDPAGINGBUFFER));
-            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+            op.Op = DXGK_OPERATION_FILL;
+            op.Pattern = pArgs->Fill.FillPattern;
+            op.Size = pArgs->Fill.FillSize;
+            op.End[1].Segment = pArgs->Fill.Destination.SegmentId;
+            op.End[1].Address = (ULONG64)pArgs->Fill.Destination.SegmentAddress.QuadPart;
+        }
+        else if (pArgs->Operation == DXGK_OPERATION_VIRTUAL_FILL)
+        {
+            op.Op = DXGK_OPERATION_FILL;
+            op.Pattern = pArgs->FillVirtual.FillPattern;
+            op.Size = pArgs->FillVirtual.FillSizeInBytes;
+            op.End[1].Segment = ~0u;
+            op.End[1].Address = pArgs->FillVirtual.DestinationVirtualAddress;
+        }
+        else if (pArgs->Operation == DXGK_OPERATION_VIRTUAL_TRANSFER)
+        {
+            op.Size = pArgs->TransferVirtual.TransferSizeInBytes;
+            op.End[0].Segment = op.End[1].Segment = ~0u;
+            op.End[0].Address = pArgs->TransferVirtual.SourceVirtualAddress;
+            op.End[1].Address = pArgs->TransferVirtual.DestinationVirtualAddress;
         }
         else
         {
-            *((DXGKARG_BUILDPAGINGBUFFER *)pArgs->pDmaBuffer) = *pArgs;
-
-            pDmaBufPos += sizeof(DXGKARG_BUILDPAGINGBUFFER);
+            op.Size = pArgs->Transfer.TransferSize;
+            op.MdlPage = pArgs->Transfer.MdlOffset;
+            op.End[0].Segment = pArgs->Transfer.Source.SegmentId;
+            if (op.End[0].Segment) op.End[0].Address = (ULONG64)pArgs->Transfer.Source.SegmentAddress.QuadPart + pArgs->Transfer.TransferOffset;
+            else op.End[0].Mdl = pArgs->Transfer.Source.pMdl;
+            op.End[1].Segment = pArgs->Transfer.Destination.SegmentId;
+            if (op.End[1].Segment) op.End[1].Address = (ULONG64)pArgs->Transfer.Destination.SegmentAddress.QuadPart + pArgs->Transfer.TransferOffset;
+            else op.End[1].Mdl = pArgs->Transfer.Destination.pMdl;
         }
+        *((MW_PAGE_OP *)pArgs->pDmaBuffer) = op;
+        pDmaBufPos += sizeof(op);
     }
     break;
 
@@ -1240,6 +1243,13 @@ CosKmAdapter::CreateAllocation(
 
     pAllocationInfo->SupportedReadSegmentSet = 1 << (kApertureSegmentId - 1);
     pAllocationInfo->SupportedWriteSegmentSet = 1 << (kApertureSegmentId - 1);
+    if (m_vramBytes && !pCosKmdAllocation->m_isPrimary && pCosKmdAllocation->m_shared)
+    {
+        pAllocationInfo->PreferredSegment.SegmentId0 = kVramSegmentId;
+        pAllocationInfo->PreferredSegment.SegmentId1 = kApertureSegmentId;
+        pAllocationInfo->SupportedReadSegmentSet |= 1 << (kVramSegmentId - 1);
+        pAllocationInfo->SupportedWriteSegmentSet |= 1 << (kVramSegmentId - 1);
+    }
 
 #else
 
@@ -1432,7 +1442,7 @@ CosKmAdapter::QueryAdapterInfo(
 
         if (!pSegmentInfo[0].pSegmentDescriptor)
         {
-            pSegmentInfo->NbSegment = 1;
+            pSegmentInfo->NbSegment = m_vramBytes ? 2 : 1;
         }
         else
         {
@@ -1456,6 +1466,19 @@ CosKmAdapter::QueryAdapterInfo(
             pApertureSegmentDesc->BaseAddress.QuadPart = COS_APERTURE_SEGMENT_BASE_ADDRESS;
             pApertureSegmentDesc->CpuTranslatedAddress.QuadPart = 0xFFFFFFFE00000000;
             pApertureSegmentDesc->Size = COS_APERTURE_SEGMENT_SIZE;
+            if (m_vramBytes && pSegmentInfo->NbSegment >= 2)
+            {
+                DXGK_SEGMENTDESCRIPTOR4 *v = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegmentInfo->pSegmentDescriptor + pSegmentInfo->SegmentDescriptorStride);
+                memset(v, 0, sizeof(*v));
+                v->Flags.CpuVisible = true;
+                v->Flags.PopulatedFromSystemMemory = true;
+                v->Flags.PreservedDuringStandby = true;
+                v->Flags.PreservedDuringHibernate = true;
+                v->BaseAddress.QuadPart = 0;
+                v->CpuTranslatedAddress.QuadPart = (LONGLONG)m_vramPa;
+                v->Size = m_vramBytes;
+                MwLog("gpu: segments: aperture and %u MB of its own (stride %u)\n", (ULONG)(m_vramBytes >> 20), (ULONG)pSegmentInfo->SegmentDescriptorStride);
+            }
 
 #else
 

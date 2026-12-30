@@ -912,8 +912,13 @@ void MwDisplay::CopyThread(PVOID)
     LONG dumps = 0;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 2);
     const ULONG64 began = KeQueryInterruptTime();
-    bool confirmed = !g_MwWddm24;
+    bool confirmed = !g_MwWddm24, vram = !g_MwVram;
     for (;;) {
+        if (!vram && s_frames >= 3 && KeQueryInterruptTime() - began > 400000000ull) {
+            vram = true;
+            MwTryWorksVram(g_MwVram);
+            MwLog("gpu: %u MB of its own works (40 s, %d frames)\n", g_MwVram, s_frames);
+        }
         if (!confirmed && s_frames >= 3 && KeQueryInterruptTime() - began > 200000000ull) {
             confirmed = true;
             MwTryWorks(g_MwWddm24);
