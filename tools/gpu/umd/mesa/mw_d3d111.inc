@@ -414,6 +414,8 @@ mw11_reclaim(DXGI_DDI_ARG_RECLAIMRESOURCES *a)
    return S_OK;
 }
 
+#include "mw_d3d11.inc"
+
 static void
 mw11_fill(D3D10DDIARG_CREATEDEVICE *c, const D3D10_1DDI_DEVICEFUNCS *t10)
 {
@@ -491,6 +493,8 @@ mw11_fill(D3D10DDIARG_CREATEDEVICE *c, const D3D10_1DDI_DEVICEFUNCS *t10)
    *(void **)&f->pfnCalcDeferredContextHandleSize = *(void **)&f->pfnCalcPrivateDeferredContextSize =
       *(void **)&f->pfnCalcPrivateCommandListSize = *(void **)&f->pfnCalcPrivateTessellationShaderSize =
       *(void **)&f->pfnCalcPrivateUnorderedAccessViewSize = (void *)mw_size;
+   if (mw_caps11())
+      l5_fill(f);
    if (c->ppfnRetrieveSubObject)
       *c->ppfnRetrieveSubObject = mw11_sub_object;
 

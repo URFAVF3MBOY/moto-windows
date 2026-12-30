@@ -48,6 +48,24 @@ int main(void)
            l->maxVertexInputAttributes, l->maxColorAttachments, l->maxImageDimension2D, l->maxSamplerAnisotropy,
            l->framebufferColorSampleCounts, l->maxComputeSharedMemorySize, l->maxComputeWorkGroupInvocations,
            l->maxDescriptorSetUniformBuffersDynamic);
+    printf("per stage: samplers %u sampled images %u storage images %u resources %u  sets %u  set: samplers %u images %u storage buffers %u storage images %u\n",
+           l->maxPerStageDescriptorSamplers, l->maxPerStageDescriptorSampledImages, l->maxPerStageDescriptorStorageImages,
+           l->maxPerStageResources, l->maxBoundDescriptorSets, l->maxDescriptorSetSamplers, l->maxDescriptorSetSampledImages,
+           l->maxDescriptorSetStorageBuffers, l->maxDescriptorSetStorageImages);
+    printf("align: storage buffer %u uniform buffer %u texel buffer %u  texel buffer elements %u  storage buffer range %u\n",
+           (unsigned)l->minStorageBufferOffsetAlignment, (unsigned)l->minUniformBufferOffsetAlignment,
+           (unsigned)l->minTexelBufferOffsetAlignment, l->maxTexelBufferElements, l->maxStorageBufferRange);
+    printf("compute: groups %u %u %u size %u %u %u  gather offset %d..%u  layers %u  3D %u  frag outputs %u combined %u\n",
+           l->maxComputeWorkGroupCount[0], l->maxComputeWorkGroupCount[1], l->maxComputeWorkGroupCount[2],
+           l->maxComputeWorkGroupSize[0], l->maxComputeWorkGroupSize[1], l->maxComputeWorkGroupSize[2],
+           l->minTexelGatherOffset, l->maxTexelGatherOffset, l->maxImageArrayLayers, l->maxImageDimension3D,
+           l->maxFragmentOutputAttachments, l->maxFragmentCombinedOutputResources);
+    printf("tess: level %u patch %u in %u out %u patch out %u total %u eval in %u out %u; gs: inv %u in %u out %u verts %u total %u\n",
+           l->maxTessellationGenerationLevel, l->maxTessellationPatchSize, l->maxTessellationControlPerVertexInputComponents,
+           l->maxTessellationControlPerVertexOutputComponents, l->maxTessellationControlPerPatchOutputComponents,
+           l->maxTessellationControlTotalOutputComponents, l->maxTessellationEvaluationInputComponents,
+           l->maxTessellationEvaluationOutputComponents, l->maxGeometryShaderInvocations, l->maxGeometryInputComponents,
+           l->maxGeometryOutputComponents, l->maxGeometryOutputVertices, l->maxGeometryTotalOutputComponents);
     {
         VkPhysicalDeviceLineRasterizationFeaturesEXT lr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT };
         VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &lr };
@@ -68,7 +86,10 @@ int main(void)
         { VK_FORMAT_D24_UNORM_S8_UINT, "D24S8" }, { VK_FORMAT_D32_SFLOAT_S8_UINT, "D32S8" },
         { VK_FORMAT_D16_UNORM, "D16" }, { VK_FORMAT_D32_SFLOAT, "D32F" }, { VK_FORMAT_S8_UINT, "S8" },
         { VK_FORMAT_R8G8B8A8_UNORM, "RGBA8" }, { VK_FORMAT_B8G8R8A8_UNORM, "BGRA8" },
-        { VK_FORMAT_R16G16B16A16_SFLOAT, "RGBA16F" }, { VK_FORMAT_R8G8B8_UNORM, "RGB8" } };
+        { VK_FORMAT_R16G16B16A16_SFLOAT, "RGBA16F" }, { VK_FORMAT_R8G8B8_UNORM, "RGB8" },
+        { VK_FORMAT_R32_UINT, "R32U" }, { VK_FORMAT_R32_SFLOAT, "R32F" }, { VK_FORMAT_R32G32B32A32_SFLOAT, "RGBA32F" }, { VK_FORMAT_R32G32B32_SFLOAT, "RGB32F" },
+        { VK_FORMAT_B10G11R11_UFLOAT_PACK32, "R11G11B10" }, { VK_FORMAT_A2B10G10R10_UNORM_PACK32, "RGB10A2" }, { VK_FORMAT_R8_UNORM, "R8" },
+        { VK_FORMAT_R16_SFLOAT, "R16F" }, { VK_FORMAT_R8G8_UNORM, "RG8" }, { VK_FORMAT_R16_UNORM, "R16" } };
     for (int i = 0; i < (int)(sizeof fm / sizeof fm[0]); i++) {
         VkFormatProperties fp; GIPA(inst, vkGetPhysicalDeviceFormatProperties)(pd, fm[i].f, &fp);
         printf("format %-8s optimal 0x%05x linear 0x%05x buffer 0x%05x\n", fm[i].n, fp.optimalTilingFeatures,

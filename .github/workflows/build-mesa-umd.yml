@@ -378,6 +378,16 @@ jobs:
           Set-Content $di $c.Replace("#define D3D10DDI_MINOR_HEADER_VERSION 2", "#define D3D10DDI_MINOR_HEADER_VERSION 2`n#define D3D11DDI_MINOR_HEADER_VERSION 3").Replace("#include <d3d10_1.h>", "#include <d3d11_1.h>")
           $st = "mesa\src\gallium\frontends\d3d10umd\State.h"
           Add-Content $st "`nstatic inline bool`nmw_d3d111(void)`n{`n   return !mw_d3d100() && getenv(`"MW_D3D111`");`n}"
+          $fe = "mesa\src\gallium\frontends\d3d10umd"
+          Copy-Item tools\gpu\umd\mesa\mw_d3d11.inc, tools\gpu\umd\mesa\mw_sm5.c, tools\gpu\umd\mesa\mw_sm5.h $fe
+          $c = Once (Get-Content "$fe\meson.build" -Raw) "    'D3DKMT.cpp'," 1 "meson.build"
+          Set-Content "$fe\meson.build" ($c.Replace("    'D3DKMT.cpp',", "    'D3DKMT.cpp',`n    'mw_sm5.c',") -replace '(?m)^\)\s*\z', "  dependencies : idep_nir,`n)")
+          $c = Once (Get-Content $st -Raw) "   BOOL vbuffers_changed;" 1 "State.h"
+          $c = Once $c "   struct pipe_stream_output_target *so_target;" 1 "State.h"
+          Set-Content $st ($c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct l5 *l5;").Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   UINT mw_stride;") + "`nstatic inline bool`nmw_caps11(void)`n{`n   const char *e = getenv(`"MW_D3D111`");`n   return mw_d3d111() && e && !strcmp(e, `"11`");`n}")
+          $rc = Get-Content "$fe\Resource.cpp" -Raw
+          $rc = Once $rc "   if (flags & D3D10_DDI_BIND_PRESENT)" 1 "Resource.cpp"
+          Set-Content "$fe\Resource.cpp" $rc.Replace("   if (flags & D3D10_DDI_BIND_PRESENT)", "   if (flags & D3D11_DDI_BIND_UNORDERED_ACCESS)`n      bind |= PIPE_BIND_SHADER_IMAGE;`n`n   if (flags & D3D10_DDI_BIND_PRESENT)")
           $ad = "mesa\src\gallium\frontends\d3d10umd\Adapter.cpp"
           $c = (Get-Content $ad -Raw).Replace("`r`n", "`n")
           $c = Once $c "   D3D11_0_7_DDI_SUPPORTED,`n#endif`n};" 1 "Adapter.cpp"
@@ -385,7 +395,7 @@ jobs:
           $c = Once $c "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);" 1 "Adapter.cpp"
           $c = $c.Replace("return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);", "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions) - !mw_d3d111();")
           $c = Once $c "   memset(pData->pData, 0, pData->DataSize);" 1 "Adapter.cpp"
-          $c = $c.Replace("   memset(pData->pData, 0, pData->DataSize);", "   memset(pData->pData, 0, pData->DataSize);`n   if (mw_d3d111() && pData->Type == D3D11DDICAPS_3DPIPELINESUPPORT)`n      ((D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData)->Caps =`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);")
+          $c = $c.Replace("   memset(pData->pData, 0, pData->DataSize);", "   memset(pData->pData, 0, pData->DataSize);`n   if (mw_d3d111() && pData->Type == D3D11DDICAPS_3DPIPELINESUPPORT)`n      ((D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData)->Caps =`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |`n         (mw_caps11() ? D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) : 0);`n   if (mw_caps11() && pData->Type == D3D11DDICAPS_SHADER)`n      ((D3D11DDI_SHADER_CAPS *)pData->pData)->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;")
           Set-Content $ad $c
           $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
           $c = (Get-Content $dv -Raw).Replace("`r`n", "`n")
