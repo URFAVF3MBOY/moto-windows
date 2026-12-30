@@ -4,6 +4,7 @@
 #include "MwLog.h"
 #include "MwGpuHw.h"
 #include "MwUapi.h"
+#include "MwVideo.h"
 
 #ifndef ARM64_DC_CIVAC
 #define ARM64_DC_CIVAC  0x1bf1
@@ -1646,6 +1647,11 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
     if (h->Op == MW_ESC_CLOCK) {
         if (Size < sizeof(MW_ESC_CLOCKCTL)) { h->Status = STATUS_BUFFER_TOO_SMALL; return STATUS_SUCCESS; }
         h->Status = ClkEscape((MW_ESC_CLOCKCTL *)Data);
+        return STATUS_SUCCESS;
+    }
+    if (h->Op == MW_ESC_VIDEO_OP) {
+        if (Size < sizeof(MW_ESC_VIDEO)) { h->Status = STATUS_BUFFER_TOO_SMALL; return STATUS_SUCCESS; }
+        h->Status = MwVideoEscape((MW_ESC_VIDEO *)Data);
         return STATUS_SUCCESS;
     }
     if (h->Op == MW_ESC_FLIP_WAIT) {

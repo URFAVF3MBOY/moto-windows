@@ -12,6 +12,7 @@
 #include "CosKmdDevice.h"
 #include "MwGpuHw.h"
 #include "MwUapi.h"
+#include "MwVideo.h"
 #include "MwPresent.h"
 #include "MwLog.h"
 #include "CosKmdGlobal.h"
@@ -883,6 +884,7 @@ CosKmAdapter::Start(
     m_mwTableCount = 0; m_mwLastVa = 0; m_mwLastPa = 0; m_mwLastProcess = NULL; m_mwUpdates = 0; m_mwFlushes = 0;
 
     {
+        MwVideoInit();
         NTSTATUS hw = MwHwStart();
         MwLog("gpu: MwHwStart -> %x, firmware %s\n", hw, MwHwFirmwareRunning() ? "running" : "not running");
         static LONG s_bugInit;
@@ -897,6 +899,7 @@ NTSTATUS
 CosKmAdapter::Stop()
 {
     MwDisplayStop();
+    MwVideoStop();
     MwHwStop();
 
     m_workerExit = true;

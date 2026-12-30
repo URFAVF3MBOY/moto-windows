@@ -75,6 +75,18 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="MwVideo.c">
+      <AdditionalOptions>/kernel</AdditionalOptions>
+      <WppEnabled>false</WppEnabled>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <CustomBuild Include="smc.asm">
+      <Command>"$(VCToolsInstallDir)bin\Hostx64\arm64\armasm64.exe" -nologo smc.asm "$(IntDir)smc.obj"</Command>
+      <Outputs>$(IntDir)smc.obj</Outputs>
+      <LinkObjects>true</LinkObjects>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <ItemGroup>

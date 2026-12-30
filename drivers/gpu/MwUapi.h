@@ -159,3 +159,14 @@ typedef struct {
     unsigned int       Set, Level, Count, Reserved;
     unsigned int       Off[MW_DRAM_REGS], Regs[MW_DRAM_REGS];
 } MW_ESC_DRAMCTL;
+
+#define MW_ESC_VIDEO_OP        15u
+#define MW_VIDEO_OPEN          1u
+#define MW_VIDEO_DECODE        2u
+#define MW_VIDEO_CLOSE         3u
+typedef struct {
+    MW_ESCAPE_HDR      Hdr;
+    unsigned int       Cmd, Session, Width, Height;
+    unsigned long long BitsVa, OutVa, OutSize;
+    unsigned int       BitsSize, HeaderSize, Pitch, Error, DecodeUs, CopyUs;
+} MW_ESC_VIDEO;
