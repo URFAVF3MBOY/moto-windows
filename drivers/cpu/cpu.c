@@ -571,11 +571,10 @@ static VOID HeatCap(VOID)
     LONG C = HottestCore();
     LONG Slow = gSlowC, Now = C;
     gCpuC = C;
-    if (C == 0) ;
-    else if (Slow == 0 || gHeatSec == 0) Slow = C * 256;
-    else Slow += (C * 256 - Slow) / (LONG)(gHeatSec * 2);
+    if (C && (Slow == 0 || gHeatSec == 0)) Slow = C * 256;
+    else if (C) Slow += (C * 256 - Slow) / (LONG)(gHeatSec * 2);
     gSlowC = Slow;
-    C = C ? (Slow + 128) / 256 : 0;
+    C = (Slow + 128) / 256;
     for (ULONG d = 0; d < NDOM; d++) {
         DOM *D = &gDom[d];
         LONG Ix = gCapIx[d];
