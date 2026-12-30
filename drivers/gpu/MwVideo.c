@@ -201,18 +201,18 @@ static VOID Serve(ULONG *m)
     const ULONG i = m[4] - INST(0);
     SESSION *s = i < SESSIONS ? g_S[i] : NULL;
     ULONG k;
-    const ULONG id = m[0], type = m[6];
+    const ULONG id = m[0], type = m[6], pool = type == 2 ? 1 : type;
     m[1] = i < SESSIONS ? CTX(i) : 0;
     if (id == 0xC005) {
         ULONG64 iova = 0;
-        ULONG size = (m[7] + 0xFFF) & ~0xFFFu;
+        ULONG size = (m[7] + 0x103F) & ~0xFFFu;
         if (type == 6) { iova = RSV_IOVA + SHM_OFF; m[7] = SHM_SIZE; m[14] = 0x5FBFF001; m[15] = 0x5FBFD001; }
-        else if (type <= 1 && s && size && size <= 0x4000000) {
+        else if (pool <= 1 && s && m[7] && m[7] <= 0x4000000) {
             for (k = 0; k < MAX_WORK && s->Work[k].Used; k++) ;
-            if (k < MAX_WORK) iova = Gap(type, size);
-            if (iova && !BufMake(&s->Work[k], type, iova, size, MmWriteCombined)) iova = 0;
-            if (!iova) Log("video: no memory for the decoder (%x bytes)\n", size);
+            if (k < MAX_WORK) iova = Gap(pool, size);
+            if (iova && !BufMake(&s->Work[k], pool, iova, size, MmWriteCombined)) iova = 0;
         }
+        if (!iova) Log("video: no memory for the decoder (kind %u, %x bytes)\n", type, m[7]);
         m[0] = 0xD005; m[2] = iova ? 0 : (ULONG)-1;
         m[8] = m[10] = (ULONG)iova; m[9] = m[11] = (ULONG)(iova >> 32); m[12] = 0x1000; m[13] = 0;
         Tx(m, 0x40);
