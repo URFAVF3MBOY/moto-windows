@@ -1243,7 +1243,8 @@ CosKmAdapter::CreateAllocation(
 
     pAllocationInfo->SupportedReadSegmentSet = 1 << (kApertureSegmentId - 1);
     pAllocationInfo->SupportedWriteSegmentSet = 1 << (kApertureSegmentId - 1);
-    if (m_vramBytes && !pCosKmdAllocation->m_isPrimary && pCosKmdAllocation->m_shared)
+    if (m_vramBytes && pCosAllocation == &mwTestAllocation && !pCosKmdAllocation->m_isPrimary && !pCosKmdAllocation->m_shared &&
+        !pCreateAllocation->Flags.Resource && pCosAllocation->m_hwSizeBytes >= (1u << 20))
     {
         pAllocationInfo->PreferredSegment.SegmentId0 = kVramSegmentId;
         pAllocationInfo->PreferredSegment.SegmentId1 = kApertureSegmentId;
@@ -1471,7 +1472,6 @@ CosKmAdapter::QueryAdapterInfo(
                 DXGK_SEGMENTDESCRIPTOR4 *v = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegmentInfo->pSegmentDescriptor + pSegmentInfo->SegmentDescriptorStride);
                 memset(v, 0, sizeof(*v));
                 v->Flags.CpuVisible = true;
-                v->Flags.PopulatedFromSystemMemory = true;
                 v->Flags.PreservedDuringStandby = true;
                 v->Flags.PreservedDuringHibernate = true;
                 v->BaseAddress.QuadPart = 0;
