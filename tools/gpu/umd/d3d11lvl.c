@@ -529,7 +529,7 @@ static void t_video(void)
     ID3D11VideoDevice *vd = NULL; ID3D11VideoContext *vc = NULL;
     ID3D11VideoProcessorEnumerator *e = NULL; ID3D11VideoProcessor *vp = NULL;
     ID3D11VideoProcessorInputView *iv = NULL; ID3D11VideoProcessorOutputView *ov = NULL;
-    D3D11_TEXTURE2D_DESC td = { 64, 64, 1, 1, DXGI_FORMAT_NV12, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+    D3D11_TEXTURE2D_DESC td = { 64, 64, 1, 1, DXGI_FORMAT_NV12, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET };
     D3D11_SUBRESOURCE_DATA sd = { nv, 64, 0 };
     ID3D11Texture2D *in = NULL, *out = NULL, *st = NULL;
     HRESULT h[8] = { 0 };
@@ -551,7 +551,9 @@ static void t_video(void)
     if (vp && iv && ov) {
         const RECT to = { 16, 16, 48, 48 };
         D3D11_VIDEO_PROCESSOR_STREAM s = { TRUE };
+        const D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = { 0, 0, 0, 0, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 };
         s.pInputSurface = iv;
+        ID3D11VideoContext_VideoProcessorSetStreamColorSpace(vc, vp, 0, &cs);
         ID3D11VideoContext_VideoProcessorSetStreamDestRect(vc, vp, 0, TRUE, &to);
         h[7] = ID3D11VideoContext_VideoProcessorBlt(vc, vp, ov, 0, 1, &s);
     }
