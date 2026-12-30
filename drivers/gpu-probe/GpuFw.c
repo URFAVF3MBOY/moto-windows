@@ -631,6 +631,8 @@ GpuFwSetupInterface (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
   return TRUE;
 }
 
+STATIC VOID GpuFwPatchIsr (GPU_FW *Fw);
+
 STATIC BOOLEAN
 GpuFwPrepare (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
 {
@@ -661,6 +663,7 @@ GpuFwPrepare (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
   if (!GpuFwLoadImage (Fw, Img, Len) || !GpuFwSetupInterface (Fw, Img, Len)) {
     return FALSE;
   }
+  GpuFwPatchIsr (Fw);
   GPU_BARRIER ();
   return TRUE;
 }
@@ -932,78 +935,65 @@ GpuFwLogStopped (GPU_FW *Fw)
   }
 }
 
-STATIC VOID
-GpuFwLogMeta (CONST CHAR8 *What, UINT32 Addr, UINT32 Words)
-{
-  for (UINT32 i = 0; i < Words; i += 8) {
-    UINT32 V[8];
-    for (UINT32 k = 0; k < 8; k++) {
-      V[k] = 0xDEADDEAD;
-      GpuMetaRead (Addr + (i + k) * 4, &V[k]);
-    }
-    GPU_LOG (("gpu-probe:   %a %08x: %08x %08x %08x %08x %08x %08x %08x %08x\n", What, Addr + i * 4,
-              V[0], V[1], V[2], V[3], V[4], V[5], V[6], V[7]));
-  }
-}
+#define GPU_FW_ISR_SLOT    0x38883208u
+#define GPU_FW_ISR_RET     0x400025A0u
+#define GPU_FW_ISR_STORE   0x12D0u
 
 STATIC UINT32 mGpuFwResumes = 0;
 STATIC UINT32 mGpuFwNoResume = 0;
-STATIC volatile UINT32 *(*mGpuFwRecipe) (VOID) = NULL;
+STATIC UINT32 mGpuFwNoPatch = 0;
+STATIC UINT32 mGpuFwIsr[2];
 
 STATIC VOID
-GpuFwStep (UINT32 Op, UINT32 A, UINT32 B)
+GpuFwPatchIsr (GPU_FW *Fw)
 {
-  STATIC UINT32 Pc[64], Ev[64];
-  switch (Op) {
-  case 1: GpuFwMetaCoreWrite (A, B); break;
-  case 2: GpuMetaWrite (A, B); break;
-  case 3: GPU_W32 (GPU_RGX + (A & 0xFFFFC), B); break;
-  case 4: GpuFwMetaCoreWrite (A, GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS)); break;
-  case 5: GPU_STALL (B > 1000 ? 1000 : B); break;
-  case 6: GPU_W32 (GPU_RGX + RGX_CR_MTS_SCHEDULE, B); break;
-  case 7:
-    B = B > 64 ? 64 : B;
-    for (UINT32 i = 0; i < B; i++) {
-      Pc[i] = ~0u;
-      GpuFwMetaCoreRead (META_CR_THR0_PC, &Pc[i]);
-      Ev[i] = GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS);
-    }
-    for (UINT32 i = 0; i + 4 <= B; i += 4) {
-      GPU_LOG (("gpu-probe:   went %08x/%08x %08x/%08x %08x/%08x %08x/%08x\n", Pc[i], Ev[i], Pc[i + 1], Ev[i + 1],
-                Pc[i + 2], Ev[i + 2], Pc[i + 3], Ev[i + 3]));
-    }
-    break;
-  case 8: GpuFwLogMeta ("step", A, B > 256 ? 256 : B); break;
-  default: break;
+  volatile UINT16 *W = (volatile UINT16 *)(Fw->Main.Va + Fw->Off[GPU_FW_CODE] + GPU_FW_ISR_STORE);
+
+  if (mGpuFwNoPatch || Fw->Size[GPU_FW_CODE] < GPU_FW_ISR_STORE + 4) {
+    return;
   }
+  if (W[-1] == 0x9C62 && W[0] == 0xB500 && W[1] == 0x608E) {
+    W[0] = 0xB700;
+    GPU_LOG (("gpu-probe: interrupt loop: the handler is kept\n"));
+  } else {
+    GPU_LOG (("gpu-probe: interrupt loop not known (%04x %04x %04x), left alone\n", W[-1], W[0], W[1]));
+  }
+}
+
+STATIC VOID
+GpuFwLearnIsr (VOID)
+{
+  UINT32 V[2] = { 0, 0 };
+
+  mGpuFwIsr[1] = 0;
+  if (GpuMetaRead (GPU_FW_ISR_SLOT, &V[0]) && GpuMetaRead (GPU_FW_ISR_SLOT + 4, &V[1]) && (V[1] & 1) == 0 &&
+      ((V[1] >> 24) == 0x80 || (V[1] >> 24) == 0x40)) {
+    mGpuFwIsr[0] = V[0];
+    mGpuFwIsr[1] = V[1];
+  }
+  GPU_LOG (("gpu-probe: event handler %08x, %08x%a\n", V[0], V[1], mGpuFwIsr[1] != 0 ? "" : ": not known"));
 }
 
 STATIC BOOLEAN
 GpuFwResume (GPU_FW *Fw)
 {
-  UINT32 Pc = ~0u, Pcx = 0, Rtp = 0, St = 0, En = 0;
+  UINT32 Pc = ~0u, Rtp = 0, St = 0, En = 0, Slot = ~0u;
 
-  if (mGpuFwNoResume || !GpuFwMetaCoreRead (META_CR_THR0_PC, &Pc) || !GpuFwMetaCoreRead (META_CR_THR0_PCX, &Pcx) ||
-      !GpuFwMetaCoreRead (META_CR_CORE_REG (0, 4, META_CR_TXUD1_ID), &Rtp) || !GpuMetaRead (META_CR_T0STATUS_OFFSET, &St)) {
+  if (mGpuFwNoResume || mGpuFwIsr[1] == 0 || !GpuFwMetaCoreRead (META_CR_THR0_PC, &Pc) ||
+      !GpuFwMetaCoreRead (META_CR_CORE_REG (0, 4, META_CR_TXUD1_ID), &Rtp) ||
+      !GpuMetaRead (META_CR_T0STATUS_OFFSET, &St) || !GpuMetaRead (GPU_FW_ISR_SLOT + 4, &Slot)) {
     return FALSE;
   }
-  if (mGpuFwResumes < 6) {
-    GpuFwLogMeta ("sees", 0x82000000, 80);
-    GpuFwLogMeta ("sees", 0x38883000, 16);
-    GpuFwLogMeta ("sees", META_CR_CTRLREG_BASE (0U), 64);
-  }
-  if (Pc != 0 || (St & 0x10000) == 0 || (Rtp & 1) != 0 || Rtp < RGXFW_BOOTLDR_META_ADDR ||
-      Rtp >= RGXFW_BOOTLDR_META_ADDR + Fw->Size[GPU_FW_CODE]) {
-    GPU_LOG (("gpu-probe: stopped at %08x, status %08x, return address %08x: can't go on from there\n", Pc, St, Rtp));
+  if (Pc != 0 || Slot != 0 || Rtp != GPU_FW_ISR_RET || (St & 0x10000) == 0) {
+    GPU_LOG (("gpu-probe: stopped at %08x, status %08x, return address %08x, handler %08x: can't go on from there\n",
+              Pc, St, Rtp, Slot));
     return FALSE;
   }
-  volatile UINT32 *Do = mGpuFwRecipe != NULL ? mGpuFwRecipe () : NULL;
-  GPU_LOG (("gpu-probe: stopped with events %08x, triggers %08x\n", GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS), St));
-  if (Do != NULL && Do[0] != 0) {
-    for (UINT32 i = 0; i < Do[0] && i < 32; i++) {
-      GpuFwStep (Do[1 + i * 3], Do[2 + i * 3], Do[3 + i * 3]);
-    }
-  } else if (!GpuFwMetaCoreWrite (META_CR_THR0_PC, Rtp) || !GpuMetaWrite (META_CR_T0STATUS_OFFSET, St & ~0x00FC0000u) ||
+  if (!GpuMetaWrite (GPU_FW_ISR_SLOT, mGpuFwIsr[0]) || !GpuMetaWrite (GPU_FW_ISR_SLOT + 4, mGpuFwIsr[1]) ||
+      !GpuFwMetaCoreWrite (META_CR_CORE_REG (0, 3, META_CR_TXUD0_ID), mGpuFwIsr[0]) ||
+      !GpuFwMetaCoreWrite (META_CR_CORE_REG (0, 3, META_CR_TXUD1_ID), mGpuFwIsr[1]) ||
+      !GpuFwMetaCoreWrite (META_CR_THR0_PC, mGpuFwIsr[1]) ||
+      !GpuMetaWrite (META_CR_T0STATUS_OFFSET, St & ~0x00FC0000u) ||
       !GpuMetaWrite (META_CR_T0ENABLE_OFFSET, META_CR_TXENABLE_ENABLE_BIT)) {
     GPU_LOG (("gpu-probe: resume: the slave port doesn't answer\n"));
     return FALSE;
@@ -1011,16 +1001,13 @@ GpuFwResume (GPU_FW *Fw)
   GPU_STALL (50);
   GPU_W32 (GPU_RGX + RGX_CR_MTS_SCHEDULE, RGXFWIF_DM_GP & ~RGX_CR_MTS_SCHEDULE_DM_CLRMSK);
   GPU_BARRIER ();
-  for (UINT32 i = 0; i < 100 && Fw->KccbCtl->ui32ReadOffset != Fw->KccbCtl->ui32WriteOffset; i++) {
-    GPU_STALL (10);
-  }
+  GPU_STALL (50);
   GpuMetaRead (META_CR_T0ENABLE_OFFSET, &En);
-  GpuMetaRead (META_CR_T0STATUS_OFFSET, &St);
-  GpuFwMetaCoreRead (META_CR_THR0_PC, &Pc);
   mGpuFwResumes++;
-  GPU_LOG (("gpu-probe: RESUME %u at %08x: %a; T0ENABLE %08x T0STATUS %08x PC %08x PCX was %08x, kCCB write %u read %u, events %08x\n",
-            mGpuFwResumes, Rtp, (En & META_CR_TXENABLE_ENABLE_BIT) ? "running" : "stopped again", En, St, Pc, Pcx,
-            Fw->KccbCtl->ui32WriteOffset, Fw->KccbCtl->ui32ReadOffset, GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS)));
+  if (mGpuFwResumes <= 20 || mGpuFwResumes % 100 == 0 || !(En & META_CR_TXENABLE_ENABLE_BIT)) {
+    GPU_LOG (("gpu-probe: RESUME %u: the event handler is back, %a\n", mGpuFwResumes,
+              (En & META_CR_TXENABLE_ENABLE_BIT) ? "running" : "stopped again"));
+  }
   return (En & META_CR_TXENABLE_ENABLE_BIT) != 0;
 }
 
@@ -1033,14 +1020,16 @@ GpuFwStopped (GPU_FW *Fw)
       return FALSE;
     }
     if (i == 1) {
-      GPU_LOG (("gpu-probe: the firmware's processor STOPPED (T0ENABLE %08x): kCCB write %u read %u\n", En,
-                Fw->KccbCtl->ui32WriteOffset, Fw->KccbCtl->ui32ReadOffset));
-      if (mGpuFwResumes < 6) {
-        GpuFwLogStopped (Fw);
+      BOOLEAN Loud = mGpuFwResumes < 3;
+      if (Loud) {
+        GPU_LOG (("gpu-probe: the firmware's processor STOPPED (T0ENABLE %08x): kCCB write %u read %u\n", En,
+                  Fw->KccbCtl->ui32WriteOffset, Fw->KccbCtl->ui32ReadOffset));
       }
       if (GpuFwResume (Fw)) {
         return FALSE;
       }
+      GPU_LOG (("gpu-probe: the firmware's processor stays stopped\n"));
+      GpuFwLogStopped (Fw);
       Fw->Dead = TRUE;
     }
     GPU_STALL (10);

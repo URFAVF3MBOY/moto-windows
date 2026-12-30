@@ -108,7 +108,7 @@ typedef struct {
 #define MW_TEST_CHAIN          0x800u
 typedef struct {
     MW_ESCAPE_HDR      Hdr;
-    unsigned int       Set, Flags, Starts, Reserved;
+    unsigned int       Set, Flags, Starts, Resumes;
 } MW_ESC_TESTSW;
 
 #define MW_ESC_STATS           10u

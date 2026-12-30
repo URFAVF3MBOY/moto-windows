@@ -329,13 +329,6 @@ static BOOLEAN MapWindows(VOID)
     return TRUE;
 }
 
-static __declspec(align(64)) volatile UINT32 g_Recipe[112];
-static volatile UINT32 *RecipeGet(VOID)
-{
-    MwHwCleanRange((VOID *)g_Recipe, sizeof(g_Recipe));
-    return g_Recipe;
-}
-
 NTSTATUS MwHwStart(VOID)
 {
     ULONG lo, hi, i;
@@ -362,8 +355,6 @@ NTSTATUS MwHwStart(VOID)
     InterlockedExchange(&g_Powered, 1);
     ClkStart();
 
-    mGpuFwRecipe = RecipeGet;
-    Log("gpu: resume steps at %llx\n", (ULONG64)MmGetPhysicalAddress((PVOID)g_Recipe).QuadPart);
     mGpuFwYield = NULL;
     if (FwLoad()) {
         for (i = 0; i < 2 && !g_FwRunning; i++) {
@@ -375,6 +366,7 @@ NTSTATUS MwHwStart(VOID)
         if (g_FwRunning) {
             GpuStall(5000);
             GpuFwHealthCheck(&g_Fw);
+            GpuFwLearnIsr();
             if ((g_JobMem.Tables.Va != NULL || FwAllocBlock(&g_JobMem.Tables, GPU_MEMCTX_TABLES)) &&
                 GpuMemCtxInit(&g_JobMem, &g_Fw) && GpuJobCtxInit(&g_Job, &g_Fw, g_JobMem.FwCtxAddr, RGXFWIF_DM_GP)) {
                 Log("gpu: job context at %08x, CCB at %08x, sync at %08x\n", g_Job.CtxAddr,
@@ -1634,6 +1626,7 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
             LONG was = InterlockedExchange(&g_MwFlags, (LONG)(e->Flags & ~0x20u));
             mGpuFwHold = (e->Flags & 0x1000) ? 64 : 2048;
             mGpuFwSettle = (e->Flags >> 13) & 3;
+            mGpuFwNoPatch = (e->Flags & 0x80000) != 0;
             mGpuFwNoWait = (e->Flags & 0x40000) != 0;
             mGpuFwNoResume = (e->Flags & 0x20000) != 0;
             if (((ULONG)was ^ e->Flags) & MW_TEST_TRACE) {
@@ -1652,6 +1645,7 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
         if (e->Set && (e->Flags & 0x20) && g_FwRunning) GpuFwDumpTrace(&g_Fw, 2400);
         e->Flags = (ULONG)g_MwFlags;
         e->Starts = (ULONG)g_FwGen;
+        e->Resumes = mGpuFwResumes;
         h->Status = STATUS_SUCCESS;
         return STATUS_SUCCESS;
     }
