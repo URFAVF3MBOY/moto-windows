@@ -1625,6 +1625,7 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
             LONG was = InterlockedExchange(&g_MwFlags, (LONG)(e->Flags & ~0x20u));
             mGpuFwHold = (e->Flags & 0x1000) ? 64 : 2048;
             mGpuFwSettle = (e->Flags >> 13) & 3;
+            mGpuFwNoResume = (e->Flags & 0x20000) != 0;
             if (((ULONG)was ^ e->Flags) & MW_TEST_TRACE) {
                 KccbLock();
                 if (g_FwRunning) {
@@ -1872,9 +1873,17 @@ VOID MwHwSlcFlush(VOID)
     KccbUnlock();
 }
 
+VOID MwHwCheckAlive(VOID)
+{
+    if (!g_FwRunning) return;
+    KccbLock();
+    if (g_FwRunning) GpuFwStopped(&g_Fw);
+    KccbUnlock();
+}
+
 VOID MwHwDumpTrace(VOID)
 {
     if (!g_FwRunning) return;
-    GpuFwStopped(&g_Fw);
+    MwHwCheckAlive();
     GpuFwDumpTrace(&g_Fw, 60);
 }

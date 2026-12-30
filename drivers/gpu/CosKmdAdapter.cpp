@@ -569,6 +569,16 @@ void CosKmAdapter::MwRewakePending()
 {
     static const ULONG afterMs[] = { 10, 30, 80, 200, 400, 800, 1400 };
     ULONG64 now = KeQueryInterruptTime();
+    static ULONG64 asked;
+    if (!IsListEmpty(&m_mwPending) && now - asked > 100000ull)
+    {
+        COSDMABUFSUBMISSION *first = CONTAINING_RECORD(m_mwPending.Flink, COSDMABUFSUBMISSION, m_QueueEntry);
+        if (first->m_mwKickTime != ~0ull && now - first->m_mwKickTime > 100000ull)
+        {
+            asked = now;
+            MwHwCheckAlive();
+        }
+    }
     for (LIST_ENTRY *e = m_mwPending.Flink; e != &m_mwPending; e = e->Flink)
     {
         COSDMABUFSUBMISSION *s = CONTAINING_RECORD(e, COSDMABUFSUBMISSION, m_QueueEntry);

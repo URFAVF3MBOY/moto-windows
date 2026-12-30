@@ -41,6 +41,7 @@ VOID     MwHwDumpCtx(PVOID Ctx, ULONG Type);
 NTSTATUS MwDisplayFlipWait(ULONG64 Va, ULONG64 Value);
 NTSTATUS MwDisplayReadScreen(ULONG64 Va, ULONG64 Size, ULONG Pitch, ULONG *Width, ULONG *Height, ULONG *Frames,
                              ULONG *Rotation);
+VOID     MwHwCheckAlive(VOID);
 VOID     MwHwRewake(PVOID Ctx, ULONG Type, ULONG Fence, ULONG Try);
 BOOLEAN  MwHwKickRender(PVOID *Ctx, PVOID MemCtx, const VOID *Static, ULONG StaticSize, VOID *Job, ULONG JobSize,
                         PVOID After , volatile ULONG **pSync, ULONG *pJob);
