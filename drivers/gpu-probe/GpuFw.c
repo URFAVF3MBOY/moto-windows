@@ -631,8 +631,6 @@ GpuFwSetupInterface (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
   return TRUE;
 }
 
-STATIC VOID GpuFwPatchIsr (GPU_FW *Fw);
-
 STATIC BOOLEAN
 GpuFwPrepare (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
 {
@@ -663,7 +661,6 @@ GpuFwPrepare (GPU_FW *Fw, CONST IMG_UINT8 *Img, IMG_UINT32 Len)
   if (!GpuFwLoadImage (Fw, Img, Len) || !GpuFwSetupInterface (Fw, Img, Len)) {
     return FALSE;
   }
-  GpuFwPatchIsr (Fw);
   GPU_BARRIER ();
   return TRUE;
 }
@@ -937,32 +934,34 @@ GpuFwLogStopped (GPU_FW *Fw)
 
 #define GPU_FW_ISR_SLOT    0x38883208u
 #define GPU_FW_ISR_RET     0x400025A0u
-#define GPU_FW_ISR_STORE   0x12D0u
 
 STATIC UINT32 mGpuFwResumes = 0;
 STATIC UINT32 mGpuFwNoResume = 0;
-STATIC UINT32 mGpuFwNoPatch = 0;
 STATIC UINT32 mGpuFwIsr[2];
 
-STATIC VOID
-GpuFwPatchIsr (GPU_FW *Fw)
+STATIC volatile UINT32 *
+GpuFwIsrRam (GPU_FW *Fw)
 {
-  volatile UINT16 *W = (volatile UINT16 *)(Fw->Main.Va + Fw->Off[GPU_FW_CODE] + GPU_FW_ISR_STORE);
+  return (volatile UINT32 *)GpuFwHostAddr (Fw, GPU_FW_ISR_SLOT, 8);
+}
 
-  if (mGpuFwNoPatch || Fw->Size[GPU_FW_CODE] < GPU_FW_ISR_STORE + 4) {
-    return;
-  }
-  if (W[-1] == 0x9C62 && W[0] == 0xB500 && W[1] == 0x608E) {
-    W[0] = 0xB700;
-    GPU_LOG (("gpu-probe: interrupt loop: the handler is kept\n"));
-  } else {
-    GPU_LOG (("gpu-probe: interrupt loop not known (%04x %04x %04x), left alone\n", W[-1], W[0], W[1]));
+STATIC VOID
+GpuFwKeepIsr (GPU_FW *Fw, BOOLEAN On)
+{
+  volatile UINT32 *Ram = GpuFwIsrRam (Fw);
+
+  if (Ram != NULL && mGpuFwIsr[1] != 0) {
+    Ram[0] = On ? mGpuFwIsr[0] : 0;
+    Ram[1] = On ? mGpuFwIsr[1] : 0;
+    (VOID)Ram[1];
+    GPU_BARRIER ();
   }
 }
 
 STATIC VOID
-GpuFwLearnIsr (VOID)
+GpuFwLearnIsr (GPU_FW *Fw)
 {
+  volatile UINT32 *Ram = GpuFwIsrRam (Fw);
   UINT32 V[2] = { 0, 0 };
 
   mGpuFwIsr[1] = 0;
@@ -971,7 +970,9 @@ GpuFwLearnIsr (VOID)
     mGpuFwIsr[0] = V[0];
     mGpuFwIsr[1] = V[1];
   }
-  GPU_LOG (("gpu-probe: event handler %08x, %08x%a\n", V[0], V[1], mGpuFwIsr[1] != 0 ? "" : ": not known"));
+  GPU_LOG (("gpu-probe: event handler %08x, %08x%a; in memory %08x, %08x\n", V[0], V[1],
+            mGpuFwIsr[1] != 0 ? "" : " (not known)", Ram != NULL ? Ram[0] : 0, Ram != NULL ? Ram[1] : 0));
+  GpuFwKeepIsr (Fw, TRUE);
 }
 
 STATIC BOOLEAN
@@ -1005,8 +1006,9 @@ GpuFwResume (GPU_FW *Fw)
   GpuMetaRead (META_CR_T0ENABLE_OFFSET, &En);
   mGpuFwResumes++;
   if (mGpuFwResumes <= 20 || mGpuFwResumes % 100 == 0 || !(En & META_CR_TXENABLE_ENABLE_BIT)) {
-    GPU_LOG (("gpu-probe: RESUME %u: the event handler is back, %a\n", mGpuFwResumes,
-              (En & META_CR_TXENABLE_ENABLE_BIT) ? "running" : "stopped again"));
+    volatile UINT32 *Ram = GpuFwIsrRam (Fw);
+    GPU_LOG (("gpu-probe: RESUME %u: the event handler is back (in memory %08x), %a\n", mGpuFwResumes,
+              Ram != NULL ? Ram[1] : 0, (En & META_CR_TXENABLE_ENABLE_BIT) ? "running" : "stopped again"));
   }
   return (En & META_CR_TXENABLE_ENABLE_BIT) != 0;
 }

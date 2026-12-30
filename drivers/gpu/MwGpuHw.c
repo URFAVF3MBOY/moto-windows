@@ -366,7 +366,7 @@ NTSTATUS MwHwStart(VOID)
         if (g_FwRunning) {
             GpuStall(5000);
             GpuFwHealthCheck(&g_Fw);
-            GpuFwLearnIsr();
+            GpuFwLearnIsr(&g_Fw);
             if ((g_JobMem.Tables.Va != NULL || FwAllocBlock(&g_JobMem.Tables, GPU_MEMCTX_TABLES)) &&
                 GpuMemCtxInit(&g_JobMem, &g_Fw) && GpuJobCtxInit(&g_Job, &g_Fw, g_JobMem.FwCtxAddr, RGXFWIF_DM_GP)) {
                 Log("gpu: job context at %08x, CCB at %08x, sync at %08x\n", g_Job.CtxAddr,
@@ -1626,7 +1626,7 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
             LONG was = InterlockedExchange(&g_MwFlags, (LONG)(e->Flags & ~0x20u));
             mGpuFwHold = (e->Flags & 0x1000) ? 64 : 2048;
             mGpuFwSettle = (e->Flags >> 13) & 3;
-            mGpuFwNoPatch = (e->Flags & 0x80000) != 0;
+            if (g_FwRunning) GpuFwKeepIsr(&g_Fw, !(e->Flags & 0x80000));
             mGpuFwNoWait = (e->Flags & 0x40000) != 0;
             mGpuFwNoResume = (e->Flags & 0x20000) != 0;
             if (((ULONG)was ^ e->Flags) & MW_TEST_TRACE) {
