@@ -55,6 +55,7 @@ AddReg         = gpu_Svc_AddReg
 HKR,, MwDisplay, 0x00010001, 1
 HKR,, MwWddm24, 0x00010001, 1
 HKR,, MwUmd, 0x00010001, 4
+HKR,, VramMb, 0x00010001, 256
 
 [Strings]
 Mfg  = "moto-windows"

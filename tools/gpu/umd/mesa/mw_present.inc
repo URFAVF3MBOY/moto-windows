@@ -1110,18 +1110,6 @@ DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ul.hAllocation = r->mw_alloc;
          dev->KTCallbacks.pfnUnlock2Cb(dev->hDevice, &ul);
       }
-      if (r->mw_opened && dev->KTCallbacks.pfnEvictCb) {
-         HRESULT hr = S_OK;
-         int n = 0;
-         for (; n < 4 && SUCCEEDED(hr); n++) {
-            D3DDDICB_EVICT ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.NumAllocations = 1;
-            ev.AllocationList = &r->mw_alloc;
-            hr = dev->KTCallbacks.pfnEvictCb(dev->hDevice, &ev);
-         }
-         MW_LOG_FIRST(8, "allocation %x evicted %d times: %08lx", (unsigned)r->mw_alloc, n, (unsigned long)hr);
-      }
       {
          D3DDDICB_DEALLOCATE da;
          memset(&da, 0, sizeof(da));

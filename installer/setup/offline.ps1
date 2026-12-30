@@ -129,6 +129,9 @@ Use-Hive SYSTEM {
         $loads = @{ "06cadf0e-64ed-448a-8927-ce7bf90eb35d" = 90; "06cadf0e-64ed-448a-8927-ce7bf90eb35e" = 90; "12a0ab44-fe28-4fa9-b3bd-4b64f44960a6" = 70; "12a0ab44-fe28-4fa9-b3bd-4b64f44960a7" = 70 }
         try { foreach ($g in $loads.Keys) { foreach ($n in "ACSettingIndex", "DCSettingIndex") { Set-Dword "$p\$g" $n $loads[$g] } } }
         catch { "  processor heat setting left out ($_)" }
+        $cores = @{ "0cc5b647-c1df-4637-891a-dec35c318584" = 100; "93b8b6dc-0698-4d1c-9ee4-0644e900c85d" = 2 }
+        try { foreach ($g in $cores.Keys) { foreach ($n in "ACSettingIndex", "DCSettingIndex") { Set-Dword "$p\$g" $n $cores[$g] } } }
+        catch { "  big core setting left out ($_)" }
     }
     if ($btNv) { Invoke-Reg add "$c\Services\bluetooth\Parameters" /v Nvram /t REG_BINARY /d $btNv /f }
     if ($btAddr) { Invoke-Reg add "$c\Services\bluetooth\Parameters" /v Address /t REG_BINARY /d $btAddr /f }
