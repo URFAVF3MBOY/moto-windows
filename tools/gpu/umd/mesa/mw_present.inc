@@ -1064,6 +1064,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pOpen, D3
    Resource *r = CastResource(hResource);
    Device *dev = CastDevice(hDevice);
    r->mw_opened = true;
+   r->mw_hRT = hRTResource.handle;
    r->mw_alloc = a->hAllocation;
    MW_LOG_FIRST(40, "OpenResource: %ux%u format %u bind %x misc %x, allocation %x, cpu %p", mip.TexelWidth, mip.TexelHeight,
                 (unsigned)cr.Format, (unsigned)cr.BindFlags, (unsigned)ex->m_miscFlags, (unsigned)a->hAllocation, r->mw_cpu);
@@ -1109,7 +1110,7 @@ DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ul.hAllocation = r->mw_alloc;
          dev->KTCallbacks.pfnUnlock2Cb(dev->hDevice, &ul);
       }
-      if (!r->mw_opened) {
+      {
          D3DDDICB_DEALLOCATE da;
          memset(&da, 0, sizeof(da));
          if (r->mw_primary) {
@@ -1119,7 +1120,7 @@ DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
             da.hResource = r->mw_hRT;
          }
          HRESULT hr = dev->KTCallbacks.pfnDeallocateCb(dev->hDevice, &da);
-         MW_LOG_FIRST(8, "allocation %x freed: %08lx", (unsigned)r->mw_alloc, (unsigned long)hr);
+         MW_LOG_FIRST(8, "allocation %x %s: %08lx", (unsigned)r->mw_alloc, r->mw_opened ? "closed" : "freed", (unsigned long)hr);
       }
       r->mw_alloc = 0;
       r->mw_cpu = NULL;
