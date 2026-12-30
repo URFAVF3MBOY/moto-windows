@@ -43,7 +43,7 @@ int main(int argc, char **argv)
         esc.pPrivateDriverData = &e;
         esc.PrivateDriverDataSize = sizeof(e);
         if (D3DKMTEscape(&esc) >= 0 && e.Hdr.Status == 0) {
-            printf("switches %x starts %u\n", e.Flags, e.Starts);
+            printf("switches %x starts %u resumes %u\n", e.Flags, e.Starts, e.Resumes);
             return 0;
         }
     }
