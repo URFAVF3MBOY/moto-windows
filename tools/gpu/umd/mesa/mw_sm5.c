@@ -1749,7 +1749,11 @@ mw_sm5_to_nir(struct pipe_screen *screen, const struct mw_sm5_in *in, struct mw_
    NIR_PASS_V(s, nir_split_var_copies);
    NIR_PASS_V(s, nir_lower_var_copies);
    NIR_PASS_V(s, nir_lower_system_values);
-   NIR_PASS_V(s, nir_lower_compute_system_values, NULL);
+   if (stage == MESA_SHADER_COMPUTE) {
+      nir_lower_compute_system_values_options cs;
+      memset(&cs, 0, sizeof cs);
+      NIR_PASS_V(s, nir_lower_compute_system_values, &cs);
+   }
    if (opt->lower_int64_options)
       NIR_PASS_V(s, nir_lower_int64);
    if (screen->finalize_nir)

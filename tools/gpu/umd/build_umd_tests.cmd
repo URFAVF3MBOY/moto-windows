@@ -9,6 +9,7 @@ set C=cl /nologo /O1 /W3 /D_CRT_SECURE_NO_WARNINGS
 %C% %S%d3d11win.c /Fe:d3d11win.exe /link /subsystem:windows /entry:mainCRTStartup || exit /b 1
 %C% %S%dbgrun.c /Fe:dbgrun.exe || exit /b 1
 %C% %S%d3d11vid.c /Fe:d3d11vid.exe || exit /b 1
+%C% %S%d3d11lvl.c /Fe:d3d11lvl.exe || exit /b 1
 %C% %S%mfvid.c /Fe:mfvid.exe || exit /b 1
 %C% %S%qdc.c /Fe:qdc.exe user32.lib advapi32.lib wtsapi32.lib || exit /b 1
 echo built %O%\d3d11test.exe %O%\d3d11win.exe %O%\dbgrun.exe %O%\qdc.exe
