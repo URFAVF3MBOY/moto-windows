@@ -81,13 +81,13 @@ void CosKmAdapter::MwInitVram()
     PHYSICAL_ADDRESS lo, hi, none;
     lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFFLL; none.QuadPart = 0;
     SIZE_T bytes = (SIZE_T)g_MwVram << 20;
-    m_vramVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, none, MmCached);
+    m_vramVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, none, MmWriteCombined);
     if (!m_vramVa) { MwLog("gpu: no %u MB in one piece\n", g_MwVram); return; }
     m_vramPa = (ULONG64)MmGetPhysicalAddress(m_vramVa).QuadPart;
     RtlZeroMemory(m_vramVa, bytes);
     MwHwCleanRange(m_vramVa, bytes);
     m_vramBytes = bytes;
-    MwLog("gpu: %u MB of its own at %llx\n", g_MwVram, m_vramPa);
+    MwLog("gpu: %u MB of its own at %llx, memory type %x\n", g_MwVram, m_vramPa, MwHwMemType(m_vramVa));
 }
 
 struct MW_PAGE_OP {

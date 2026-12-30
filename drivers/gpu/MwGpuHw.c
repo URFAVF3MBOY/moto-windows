@@ -1363,6 +1363,11 @@ static NTSTATUS EscCache(MW_ESC_CACHE *e)
             IoFreeMdl(mdl);
             return GetExceptionCode();
         }
+        {
+            static volatile LONG nBig;
+            if (len >= 0x100000 && nBig < 24 && InterlockedIncrement(&nBig) <= 24)
+                Log("gpu: a program's graphics memory at %llx: type %x\n", (ULONG64)MmGetMdlPfnArray(mdl)[0] << 12, MwHwMemType((PVOID)(ULONG_PTR)va));
+        }
         if (e->Op & 1) KeFlushIoBuffers(mdl, FALSE, TRUE);
         if (e->Op & 2) KeFlushIoBuffers(mdl, TRUE, TRUE);
         MmUnlockPages(mdl);
