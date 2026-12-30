@@ -1634,6 +1634,7 @@ NTSTATUS MwHwEscape(VOID *Data, ULONG Size, PVOID Process)
             LONG was = InterlockedExchange(&g_MwFlags, (LONG)(e->Flags & ~0x20u));
             mGpuFwHold = (e->Flags & 0x1000) ? 64 : 2048;
             mGpuFwSettle = (e->Flags >> 13) & 3;
+            mGpuFwNoWait = (e->Flags & 0x40000) != 0;
             mGpuFwNoResume = (e->Flags & 0x20000) != 0;
             if (((ULONG)was ^ e->Flags) & MW_TEST_TRACE) {
                 KccbLock();

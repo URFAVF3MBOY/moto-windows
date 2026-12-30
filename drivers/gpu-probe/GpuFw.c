@@ -1048,6 +1048,8 @@ GpuFwStopped (GPU_FW *Fw)
   return Fw->Dead;
 }
 
+STATIC UINT32 mGpuFwNoWait = 0;
+
 STATIC VOID
 GpuFwJobKicked (volatile IMG_UINT32 *Sync, UINT32 Val)
 {
@@ -1071,6 +1073,9 @@ GpuFwJobsIdle (VOID)
 {
   UINT32 Us = 0, Spin = 0;
 
+  if (mGpuFwNoWait) {
+    mGpuFwNJobs = 0;
+  }
   while (mGpuFwNJobs != 0) {
     if ((INT32)(*mGpuFwJobs[0].Sync - mGpuFwJobs[0].Val) >= 0) {
       mGpuFwJobs[0] = mGpuFwJobs[--mGpuFwNJobs];
