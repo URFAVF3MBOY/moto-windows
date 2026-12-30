@@ -10,6 +10,8 @@
 
 static void MwScanSetAddress(ULONG pa);
 
+enum { MW_DWM_BUFFERS = 3, MW_BUFFERS = 8 };
+
 struct MwDisplay
 {
     static bool             s_enabled;
@@ -42,8 +44,8 @@ struct MwDisplay
     static volatile ULONG   s_planeFlags;
     static volatile LONG    s_planeFlips;
 
-    static PUCHAR           s_fbs[3];
-    static ULONG            s_fbPa[3];
+    static PUCHAR           s_fbs[MW_BUFFERS];
+    static ULONG            s_fbPa[MW_BUFFERS];
     static volatile LONG    s_front;
     static volatile LONG    s_ready;
     static volatile LONG    s_next;
@@ -55,8 +57,8 @@ struct MwDisplay
     static LONG             s_secondBuffer;
     static LONG64           s_secondFlip, s_secondPa, s_secondValue;
     static bool Promote();
-    static LONG             s_users[3];
-    static ULONG            s_used[3], s_useSeq;
+    static LONG             s_users[MW_BUFFERS];
+    static ULONG            s_used[MW_BUFFERS], s_useSeq;
     static KSPIN_LOCK       s_useLock;
     static bool ShowDirect(CosKmdAllocation *alloc, LONG64 flip);
     static KEVENT           s_scanWake, s_swapped;
@@ -89,8 +91,8 @@ bool             MwDisplay::s_active;
 CosKmAdapter    *MwDisplay::s_adapter;
 DXGK_DISPLAY_INFORMATION MwDisplay::s_post;
 PUCHAR           MwDisplay::s_fb;
-PUCHAR           MwDisplay::s_fbs[3];
-ULONG            MwDisplay::s_fbPa[3];
+PUCHAR           MwDisplay::s_fbs[MW_BUFFERS];
+ULONG            MwDisplay::s_fbPa[MW_BUFFERS];
 volatile LONG    MwDisplay::s_front;
 volatile LONG    MwDisplay::s_ready;
 volatile LONG    MwDisplay::s_next;
@@ -100,8 +102,8 @@ LONG64           MwDisplay::s_nextPa, MwDisplay::s_nextValue, MwDisplay::s_nextS
 volatile LONG    MwDisplay::s_early, MwDisplay::s_second;
 LONG             MwDisplay::s_secondBuffer;
 LONG64           MwDisplay::s_secondFlip, MwDisplay::s_secondPa, MwDisplay::s_secondValue;
-LONG             MwDisplay::s_users[3];
-ULONG            MwDisplay::s_used[3], MwDisplay::s_useSeq;
+LONG             MwDisplay::s_users[MW_BUFFERS];
+ULONG            MwDisplay::s_used[MW_BUFFERS], MwDisplay::s_useSeq;
 KSPIN_LOCK       MwDisplay::s_useLock;
 KEVENT           MwDisplay::s_scanWake;
 KEVENT           MwDisplay::s_swapped;
@@ -370,6 +372,22 @@ void MwDisplay::ScanInit()
         }
         MwLog("gpu: display: OVL0 SRC_CON %08x layer 1 at %08x: %s\n", on, at, s_fbs[2] ? "off, three buffers" : "two buffers only");
     }
+    if (g_MwDirectFlip && s_fbs[2]) {
+        PHYSICAL_ADDRESS lo, hi, none;
+        lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFLL; none.QuadPart = 0;
+        ULONG n = 0;
+        for (LONG i = MW_DWM_BUFFERS; i < MW_BUFFERS; i++) {
+            if (!s_fbs[i]) {
+                s_fbs[i] = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(size, lo, hi, none, MmWriteCombined);
+                if (!s_fbs[i]) continue;
+                s_fbPa[i] = (ULONG)MmGetPhysicalAddress(s_fbs[i]).QuadPart;
+                RtlZeroMemory(s_fbs[i], size);
+            }
+            n++;
+        }
+        MwLog("gpu: display: %u buffers for programs' own pictures, the first at %x; OVL1_2L layer 0 CON %08x\n", n, s_fbPa[MW_DWM_BUFFERS],
+              READ_REGISTER_ULONG(s_ovl + 0x30 / 4));
+    }
     HANDLE h;
     if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, ScanThread, NULL))) {
         ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&s_scanThread, NULL);
@@ -555,35 +573,50 @@ void MwDisplay::ScanThread(PVOID)
 
 static ULONG MwBytesPerPixel() { return 4; }
 
+bool MwOwnPicture(const CosKmdAllocation *al)
+{
+    return !al->m_isPrimary && al->m_shared && al->m_primaryDesc.DriverFlags == MW_SCAN_MARK;
+}
 ULONG64 MwDisplayRedirect(CosKmdAllocation *al, ULONG64 offset, ULONG64 pa)
 {
     typedef MwDisplay D;
     const SIZE_T size = (SIZE_T)D::s_post.Pitch * D::s_post.Height;
-    if (!al || al->m_magic != CosAllocationExchange::kMagic || !al->m_isPrimary || !D::s_active || !D::s_fbs[2] || offset >= size)
-        return pa;
+    if (!al || al->m_magic != CosAllocationExchange::kMagic || !D::s_active || !D::s_fbs[2] || offset >= size) return pa;
+    const bool own = MwOwnPicture(al);
+    if (!al->m_isPrimary && !own) return pa;
+    if (al->m_mwScreen < 0) return pa;
     if (!al->m_mwScreen) {
         if ((g_MwFlags & MW_NO_DIRECT) || !D::s_scanOn || al->m_mip0Info.TexelWidth != D::s_post.Width ||
             al->m_mip0Info.TexelHeight != D::s_post.Height || al->m_mip0Info.PhysicalWidth * 4 != D::s_post.Pitch ||
-            al->m_format != DXGI_FORMAT_B8G8R8A8_UNORM || al->m_hwSizeBytes != size + PAGE_SIZE) return pa;
+            al->m_format != DXGI_FORMAT_B8G8R8A8_UNORM || al->m_hwSizeBytes != size + PAGE_SIZE) {
+            if (own) InterlockedCompareExchange(&al->m_mwScreen, -1, 0);
+            return al->m_mwScreen > 0 ? D::s_fbPa[al->m_mwScreen - 1] + offset : pa;
+        }
         KIRQL q;
         KeAcquireSpinLock(&D::s_useLock, &q);
-        LONG b = 0;
+        LONG b = own ? -1 : 0;
         if (!al->m_mwScreen) {
-            for (LONG i = 1; i < 3; i++)
-                if (D::s_users[i] < D::s_users[b] || (D::s_users[i] == D::s_users[b] && D::s_used[i] < D::s_used[b])) b = i;
-            D::s_users[b]++; D::s_used[b] = ++D::s_useSeq;
-            al->m_mwScreen = b + 1;
+            for (LONG i = own ? (LONG)MW_DWM_BUFFERS : 1; i < (own ? (LONG)MW_BUFFERS : (LONG)MW_DWM_BUFFERS); i++) {
+                if (own) {
+                    if (D::s_fbs[i] && !D::s_users[i] && i != D::s_front && (!D::s_ready || i != D::s_next) &&
+                        (!D::s_second || i != D::s_secondBuffer) && (b < 0 || D::s_used[i] < D::s_used[b])) b = i;
+                } else if (D::s_users[i] < D::s_users[b] || (D::s_users[i] == D::s_users[b] && D::s_used[i] < D::s_used[b])) b = i;
+            }
+            if (b >= 0) { D::s_users[b]++; D::s_used[b] = ++D::s_useSeq; }
+            al->m_mwScreen = b < 0 ? -1 : b + 1;
         }
+        const LONG got = al->m_mwScreen;
         KeReleaseSpinLock(&D::s_useLock, q);
-        MwLog("gpu: display: primary %p is drawn straight into buffer %d (%x), %d there\n", al, al->m_mwScreen - 1,
-              D::s_fbPa[al->m_mwScreen - 1], D::s_users[al->m_mwScreen - 1]);
+        if (got < 0) { MwLog("gpu: display: no buffer left for a program's picture %p\n", al); return pa; }
+        MwLog("gpu: display: %s %p is drawn straight into buffer %d (%x), %d there\n", own ? "a program's picture" : "primary", al, got - 1,
+              D::s_fbPa[got - 1], D::s_users[got - 1]);
     }
     InterlockedIncrement(&al->m_mwScreenPages);
     return D::s_fbPa[al->m_mwScreen - 1] + offset;
 }
 void MwDisplayForget(CosKmdAllocation *al)
 {
-    if (!al || al->m_magic != CosAllocationExchange::kMagic || !al->m_mwScreen) return;
+    if (!al || al->m_magic != CosAllocationExchange::kMagic || al->m_mwScreen <= 0) return;
     KIRQL q;
     KeAcquireSpinLock(&MwDisplay::s_useLock, &q);
     MwDisplay::s_users[al->m_mwScreen - 1]--;
@@ -592,7 +625,7 @@ void MwDisplayForget(CosKmdAllocation *al)
 
 bool MwDisplay::ShowDirect(CosKmdAllocation *alloc, LONG64 flip)
 {
-    if (!alloc || alloc->m_magic != CosAllocationExchange::kMagic || !alloc->m_mwScreen) return false;
+    if (!alloc || alloc->m_magic != CosAllocationExchange::kMagic || alloc->m_mwScreen <= 0) return false;
     if ((SIZE_T)alloc->m_mwScreenPages < ((SIZE_T)s_post.Pitch * s_post.Height) >> PAGE_SHIFT) return false;
     const LONG b = alloc->m_mwScreen - 1;
     LARGE_INTEGER limit; limit.QuadPart = -10LL * 1000 * 300;
@@ -912,8 +945,13 @@ void MwDisplay::CopyThread(PVOID)
     LONG dumps = 0;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 2);
     const ULONG64 began = KeQueryInterruptTime();
-    bool confirmed = !g_MwWddm24, vram = !g_MwVram;
+    bool confirmed = !g_MwWddm24, vram = !g_MwVram, flips = !g_MwDirectFlip;
     for (;;) {
+        if (!flips && s_frames >= 300 && KeQueryInterruptTime() - began > 400000000ull) {
+            flips = true;
+            MwTryWorksFlip(g_MwDirectFlip);
+            MwLog("gpu: programs' pictures on the panel: Windows runs with it (40 s, %d frames)\n", s_frames);
+        }
         if (!vram && s_frames >= 300 && KeQueryInterruptTime() - began > 400000000ull) {
             vram = true;
             MwTryWorksVram(g_MwVram);

@@ -238,7 +238,13 @@ MW11_IFACES(mw11_gs_if, pfnGsSetShader)
 static void APIENTRY
 mw11_direct_flip(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE a, D3D10DDI_HRESOURCE b, UINT flags, BOOL *yes)
 {
-   *yes = FALSE;
+   Resource *own = CastResource(a), *dwm = CastResource(b);
+   *yes = own && dwm && own->mw_own && own->resource && dwm->resource && own->resource->width0 == dwm->resource->width0 &&
+          own->resource->height0 == dwm->resource->height0;
+   static LONG n;
+   if (InterlockedIncrement(&n) <= 12)
+      mw_log("direct flip %ux%u flags %x: %s", own && own->resource ? own->resource->width0 : 0,
+                own && own->resource ? own->resource->height0 : 0, flags, *yes ? "yes" : "no");
 }
 
 static void APIENTRY

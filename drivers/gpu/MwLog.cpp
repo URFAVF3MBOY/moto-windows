@@ -67,6 +67,8 @@ static bool TryStart(ULONG value, ULONG slot)
 extern "C" bool MwTryStart(ULONG value) { return TryStart(value, 0); }
 extern "C" bool MwTryStartVram(ULONG value) { return TryStart(value, 1); }
 extern "C" void MwTryWorksVram(ULONG value) { TryPut(value, 2, 1); }
+extern "C" bool MwTryStartFlip(ULONG value) { return TryStart(value, 2); }
+extern "C" void MwTryWorksFlip(ULONG value) { TryPut(value, 2, 2); }
 extern "C" void MwTryWorks(ULONG value) { TryPut(value, 2); }
 
 extern "C" void MwLog(const char *fmt, ...)

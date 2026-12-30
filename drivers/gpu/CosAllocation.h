@@ -23,6 +23,8 @@ enum CosHwFormat
     D24S8
 };
 
+#define MW_SCAN_MARK 0x6E616373u
+
 struct CosAllocationExchange
 {
     static const int kMagic = 'caex';

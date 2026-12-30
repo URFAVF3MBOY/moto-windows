@@ -35,6 +35,7 @@ DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY MwDdiSetVidPnSourceAddressWit
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 MwDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
 ULONG g_MwWddm24;
 ULONG g_MwVram;
+ULONG g_MwDirectFlip;
 extern "C" ULONG g_MwClkMaxMhz;
 static bool s_mwDisplay;
 }
@@ -278,6 +279,15 @@ NTSTATUS CosKmdGlobal::DriverEntry(__in IN DRIVER_OBJECT* pDriverObject, __in IN
         {
             g_MwVram = MwTryStartVram(valueInfo.Data) ? valueInfo.Data : 0;
             MwLog("gpu: %u MB of its own: %s\n", valueInfo.Data, g_MwVram ? "on" : "off, the last start with it was never confirmed");
+        }
+        DECLARE_CONST_UNICODE_STRING(mwFlipValueName, L"DirectFlip");
+        RtlZeroMemory(&valueInfo, sizeof(valueInfo));
+        if (s_mwDisplay && NT_SUCCESS(ZwQueryValueKey(keyHandle, const_cast<UNICODE_STRING*>(&mwFlipValueName),
+                KeyValuePartialInformation, &valueInfo.PartialInfo, sizeof(valueInfo), &resultLength)) &&
+            valueInfo.Type == REG_DWORD && valueInfo.Data != 0)
+        {
+            g_MwDirectFlip = MwTryStartFlip(valueInfo.Data) ? valueInfo.Data : 0;
+            MwLog("gpu: programs' pictures on the panel (try %u): %s\n", valueInfo.Data, g_MwDirectFlip ? "on" : "off, the last start with it was never confirmed");
         }
     }
     MwDisplaySetEnabled(s_mwDisplay);

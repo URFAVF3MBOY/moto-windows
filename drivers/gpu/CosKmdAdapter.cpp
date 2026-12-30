@@ -1234,7 +1234,7 @@ CosKmAdapter::CreateAllocation(
 
     pAllocationInfo->FlagsWddm2.CpuVisible = pCosKmdAllocation->m_cpuVisible;
 
-    if (pCosKmdAllocation->m_isPrimary) pAllocationInfo->FlagsWddm2.AccessedPhysically = 1;
+    if (pCosKmdAllocation->m_isPrimary || MwOwnPicture(pCosKmdAllocation)) pAllocationInfo->FlagsWddm2.AccessedPhysically = 1;
 
     pAllocationInfo->HintedBank.Value = 0;
     pAllocationInfo->MaximumRenamingListLength = 0;
@@ -1430,7 +1430,7 @@ CosKmAdapter::QueryAdapterInfo(
 
         pDriverCaps->SupportPerEngineTDR = 0;
 
-        pDriverCaps->SupportDirectFlip = 0;
+        pDriverCaps->SupportDirectFlip = MwDisplayActive() && g_MwDirectFlip ? TRUE : FALSE;
 
         pDriverCaps->SupportRuntimePowerManagement = FALSE;
 
@@ -1471,6 +1471,7 @@ CosKmAdapter::QueryAdapterInfo(
             pApertureSegmentDesc->Flags.Aperture = true;
             pApertureSegmentDesc->Flags.CpuVisible = true;
             pApertureSegmentDesc->Flags.CacheCoherent = true;
+            if (MwDisplayActive() && g_MwDirectFlip) pApertureSegmentDesc->Flags.DirectFlip = true;
             pApertureSegmentDesc->Flags.PreservedDuringStandby = true;
             pApertureSegmentDesc->Flags.PreservedDuringHibernate = true;
 

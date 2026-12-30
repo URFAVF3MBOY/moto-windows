@@ -304,11 +304,25 @@ mw_resident_locked(Device *dev, Resource *r)
    }
 }
 
+#define MW_SCAN_MARK 0x6E616373u
+
+static bool
+mw_own_picture(const D3D10DDIARG_CREATERESOURCE *pc)
+{
+   const DXGI_DDI_PRIMARY_DESC *pd = pc->pPrimaryDesc;
+   if (!pd || !(pc->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED))
+      return false;
+   const UINT w = pc->pMipInfoList[0].TexelWidth, h = pc->pMipInfoList[0].TexelHeight;
+   return w < h && pc->Format == DXGI_FORMAT_B8G8R8A8_UNORM && pc->SampleDesc.Count <= 1 && pc->MipLevels == 1 &&
+          pc->ArraySize == 1 && w == MIN2(pd->ModeDesc.Width, pd->ModeDesc.Height) && h == MAX2(pd->ModeDesc.Width, pd->ModeDesc.Height);
+}
+
 static bool
 mw_allocate(Device *dev, const D3D10DDIARG_CREATERESOURCE *pc, D3D10DDI_HRTRESOURCE hRT, Resource *r, UINT size,
             const char *what)
 {
    const DXGI_DDI_PRIMARY_DESC *pd = pc->pPrimaryDesc;
+   const bool own = pd && mw_own_picture(pc);
    const UINT w = pc->pMipInfoList[0].TexelWidth, h = pc->pMipInfoList[0].TexelHeight;
    MwCosAllocationExchange ex;
    memset(&ex, 0, sizeof(ex));
@@ -326,9 +340,11 @@ mw_allocate(Device *dev, const D3D10DDIARG_CREATERESOURCE *pc, D3D10DDI_HRTRESOU
    ex.m_sampleDesc = pc->SampleDesc;
    ex.m_mipLevels = pc->MipLevels;
    ex.m_arraySize = pc->ArraySize;
-   ex.m_isPrimary = pd != NULL;
+   ex.m_isPrimary = pd != NULL && !own;
    if (pd)
       ex.m_primaryDesc = *pd;
+   if (own)
+      ex.m_primaryDesc.DriverFlags = MW_SCAN_MARK;
    ex.m_hwWidthPixels = w;
    ex.m_hwHeightPixels = h;
    ex.m_hwSizeBytes = size;
@@ -1006,6 +1022,25 @@ CreateResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATERESOURCE *pCrea
    if (!r->resource)
       return;
 
+   D3D10DDIARG_CREATERESOURCE plain;
+   if (pd) {
+      const bool own = mw_own_picture(pCreateResource);
+      MW_LOG_FIRST(12, "primary description: %ux%u format %u flags %x misc %x bind %x, mode %ux%u rotation %u%s",
+                   pCreateResource->pMipInfoList[0].TexelWidth, pCreateResource->pMipInfoList[0].TexelHeight,
+                   (unsigned)pCreateResource->Format, (unsigned)pd->Flags, (unsigned)pCreateResource->MiscFlags,
+                   (unsigned)pCreateResource->BindFlags, (unsigned)pd->ModeDesc.Width, (unsigned)pd->ModeDesc.Height,
+                   (unsigned)pd->ModeDesc.Rotation, own ? ": can go to the panel" : "");
+      if (!own && (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED)) {
+         if (pd->Flags & DXGI_DDI_PRIMARY_OPTIONAL)
+            pCreateResource->pPrimaryDesc->DriverFlags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+         plain = *pCreateResource;
+         plain.pPrimaryDesc = NULL;
+         pCreateResource = &plain;
+      }
+      if (own || !pCreateResource->pPrimaryDesc)
+         pd = NULL;
+   }
+
    if (pd) {
       const UINT w = pCreateResource->pMipInfoList[0].TexelWidth, h = pCreateResource->pMipInfoList[0].TexelHeight;
       const UINT pitch = w * 4;
@@ -1064,6 +1099,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pOpen, D3
    Resource *r = CastResource(hResource);
    Device *dev = CastDevice(hDevice);
    r->mw_opened = true;
+   r->mw_own = ex->m_primaryDesc.DriverFlags == MW_SCAN_MARK;
    r->mw_hRT = hRTResource.handle;
    r->mw_alloc = a->hAllocation;
    MW_LOG_FIRST(40, "OpenResource: %ux%u format %u bind %x misc %x, allocation %x, cpu %p", mip.TexelWidth, mip.TexelHeight,

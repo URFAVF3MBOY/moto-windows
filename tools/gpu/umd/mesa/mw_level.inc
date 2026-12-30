@@ -19,6 +19,10 @@ mw_level(void)
          if (l && !RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "Browser11",
                                 RRF_RT_REG_DWORD, NULL, &v, &n) && !v)
             l = 0;
+         v = 0; n = sizeof(v);
+         if (name && !_stricmp(name + 1, "dwm.exe") &&
+             !RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\gpu", "DirectFlip", RRF_RT_REG_DWORD, NULL, &v, &n) && v)
+            l = 1;
       }
       level = l;
    }
