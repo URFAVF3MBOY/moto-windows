@@ -948,6 +948,35 @@ GpuFwLogMeta (CONST CHAR8 *What, UINT32 Addr, UINT32 Words)
 
 STATIC UINT32 mGpuFwResumes = 0;
 STATIC UINT32 mGpuFwNoResume = 0;
+STATIC volatile UINT32 *(*mGpuFwRecipe) (VOID) = NULL;
+
+STATIC VOID
+GpuFwStep (UINT32 Op, UINT32 A, UINT32 B)
+{
+  STATIC UINT32 Pc[64], Ev[64];
+  switch (Op) {
+  case 1: GpuFwMetaCoreWrite (A, B); break;
+  case 2: GpuMetaWrite (A, B); break;
+  case 3: GPU_W32 (GPU_RGX + (A & 0xFFFFC), B); break;
+  case 4: GpuFwMetaCoreWrite (A, GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS)); break;
+  case 5: GPU_STALL (B > 1000 ? 1000 : B); break;
+  case 6: GPU_W32 (GPU_RGX + RGX_CR_MTS_SCHEDULE, B); break;
+  case 7:
+    B = B > 64 ? 64 : B;
+    for (UINT32 i = 0; i < B; i++) {
+      Pc[i] = ~0u;
+      GpuFwMetaCoreRead (META_CR_THR0_PC, &Pc[i]);
+      Ev[i] = GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS);
+    }
+    for (UINT32 i = 0; i + 4 <= B; i += 4) {
+      GPU_LOG (("gpu-probe:   went %08x/%08x %08x/%08x %08x/%08x %08x/%08x\n", Pc[i], Ev[i], Pc[i + 1], Ev[i + 1],
+                Pc[i + 2], Ev[i + 2], Pc[i + 3], Ev[i + 3]));
+    }
+    break;
+  case 8: GpuFwLogMeta ("step", A, B > 256 ? 256 : B); break;
+  default: break;
+  }
+}
 
 STATIC BOOLEAN
 GpuFwResume (GPU_FW *Fw)
@@ -968,7 +997,13 @@ GpuFwResume (GPU_FW *Fw)
     GPU_LOG (("gpu-probe: stopped at %08x, status %08x, return address %08x: can't go on from there\n", Pc, St, Rtp));
     return FALSE;
   }
-  if (!GpuFwMetaCoreWrite (META_CR_THR0_PC, Rtp) || !GpuMetaWrite (META_CR_T0STATUS_OFFSET, St & ~0x00FC0000u) ||
+  volatile UINT32 *Do = mGpuFwRecipe != NULL ? mGpuFwRecipe () : NULL;
+  GPU_LOG (("gpu-probe: stopped with events %08x, triggers %08x\n", GPU_R32 (GPU_RGX + RGX_CR_EVENT_STATUS), St));
+  if (Do != NULL && Do[0] != 0) {
+    for (UINT32 i = 0; i < Do[0] && i < 32; i++) {
+      GpuFwStep (Do[1 + i * 3], Do[2 + i * 3], Do[3 + i * 3]);
+    }
+  } else if (!GpuFwMetaCoreWrite (META_CR_THR0_PC, Rtp) || !GpuMetaWrite (META_CR_T0STATUS_OFFSET, St & ~0x00FC0000u) ||
       !GpuMetaWrite (META_CR_T0ENABLE_OFFSET, META_CR_TXENABLE_ENABLE_BIT)) {
     GPU_LOG (("gpu-probe: resume: the slave port doesn't answer\n"));
     return FALSE;

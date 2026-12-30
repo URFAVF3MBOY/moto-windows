@@ -329,6 +329,13 @@ static BOOLEAN MapWindows(VOID)
     return TRUE;
 }
 
+static __declspec(align(64)) volatile UINT32 g_Recipe[112];
+static volatile UINT32 *RecipeGet(VOID)
+{
+    MwHwCleanRange((VOID *)g_Recipe, sizeof(g_Recipe));
+    return g_Recipe;
+}
+
 NTSTATUS MwHwStart(VOID)
 {
     ULONG lo, hi, i;
@@ -355,6 +362,8 @@ NTSTATUS MwHwStart(VOID)
     InterlockedExchange(&g_Powered, 1);
     ClkStart();
 
+    mGpuFwRecipe = RecipeGet;
+    Log("gpu: resume steps at %llx\n", (ULONG64)MmGetPhysicalAddress((PVOID)g_Recipe).QuadPart);
     mGpuFwYield = NULL;
     if (FwLoad()) {
         for (i = 0; i < 2 && !g_FwRunning; i++) {
