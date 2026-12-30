@@ -26,6 +26,8 @@ mw_level(void)
       }
       level = l;
    }
+   if (!level && GetEnvironmentVariableA("MW_PANEL", NULL, 0))
+      level = 1;
    return level;
 }
 static inline bool
