@@ -55,6 +55,8 @@ static volatile LONG gLowWant[NDOM] = { 0x7fffffff, 0x7fffffff }, gLowLo[NDOM] =
 static ULONG gGovernor = 1, gGovMs = 50, gHeadroom = 125, gDownSamples = 4;
 static ULONG gOwn = 1, gOwnMs = 20, gOwnRoom = 125, gOwnDown = 2;
 static ULONG gWarm = 58, gCool = 54, gWarmMhz = 1500;
+static ULONG gHot = 75, gHeatSec = 15;
+static volatile LONG gSlowC;
 static volatile PUCHAR gHeat;
 static volatile LONG gCpuC;
 static volatile LONG gCapIx[NDOM];
@@ -431,6 +433,7 @@ static VOID WriteStatus(VOID)
     PutDword(K, L"Governor", gGovernor);
     PutDword(K, L"OwnRuns", (ULONG)gOwnRuns);
     PutDword(K, L"HeatC", (ULONG)gCpuC);
+    PutDword(K, L"SlowC", (ULONG)(gSlowC + 128) / 256);
     PutDword(K, L"LCap", gDom[0].Mhz[gCapIx[0]]);
     PutDword(K, L"Boosts", (ULONG)gBoosts);
     PutDword(K, L"BCap", gDom[1].Mhz[gCapIx[1]]);
@@ -566,12 +569,18 @@ static LONG HottestCore(VOID)
 static VOID HeatCap(VOID)
 {
     LONG C = HottestCore();
+    LONG Slow = gSlowC, Now = C;
     gCpuC = C;
+    if (C == 0) ;
+    else if (Slow == 0 || gHeatSec == 0) Slow = C * 256;
+    else Slow += (C * 256 - Slow) / (LONG)(gHeatSec * 2);
+    gSlowC = Slow;
+    C = C ? (Slow + 128) / 256 : 0;
     for (ULONG d = 0; d < NDOM; d++) {
         DOM *D = &gDom[d];
         LONG Ix = gCapIx[d];
         if (gWarm == 0 || C == 0) Ix = 0;
-        else if (C >= (LONG)gWarm && (ULONG)Ix + 1 < D->Count && D->Mhz[Ix + 1] >= gWarmMhz) Ix++;
+        else if ((C >= (LONG)gWarm || Now >= (LONG)gHot) && (ULONG)Ix + 1 < D->Count && D->Mhz[Ix + 1] >= gWarmMhz) Ix++;
         else if (C <= (LONG)gCool && Ix > 0) Ix--;
         gCapIx[d] = Ix;
     }
@@ -720,6 +729,9 @@ static VOID ReadOwn(HANDLE K)
     ReadParam(K, L"WarmC", &gWarm);
     ReadParam(K, L"CoolC", &gCool);
     ReadParam(K, L"WarmMhz", &gWarmMhz);
+    ReadParam(K, L"HotC", &gHot);
+    ReadParam(K, L"HeatSec", &gHeatSec);
+    if (gHeatSec > 120) gHeatSec = 120;
     ReadParam(K, L"StretchUs", &gStretch);
     ReadParam(K, L"StretchMhz", &gStretchMhz);
     ReadParam(K, L"StretchBigMhz", &gStretchBig);
