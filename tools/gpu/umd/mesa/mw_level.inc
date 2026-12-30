@@ -31,5 +31,5 @@ mw_level(void)
 static inline bool
 mw_d3d111(void)
 {
-   return mw_level() > 0 && (!mw_d3d100() || !getenv("MW_D3D100"));
+   return !mw_d3d100() && mw_level() > 0;
 }

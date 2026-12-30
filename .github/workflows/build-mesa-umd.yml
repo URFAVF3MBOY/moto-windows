@@ -296,7 +296,7 @@ jobs:
           Select-String -Path $st -Pattern 'mw_|MwSetErrorAt'
           $c = Get-Content $st -Raw
           $c = Once $c "#define SUPPORT_D3D10_1 0" 1 "State.h"
-          Set-Content $st $c.Replace("#define SUPPORT_D3D10_1 0", "#define SUPPORT_D3D10_1 1`n`nstatic inline bool`nmw_d3d100(void)`n{`n   char exe[MAX_PATH] = `"`";`n   GetModuleFileNameA(NULL, exe, sizeof(exe));`n   const char *name = strrchr(exe, '\\');`n   return getenv(`"MW_D3D100`") || (name && !_stricmp(name + 1, `"dwm.exe`"));`n}")
+          Set-Content $st $c.Replace("#define SUPPORT_D3D10_1 0", "#define SUPPORT_D3D10_1 1`n`nstatic inline bool`nmw_in_dwm(void)`n{`n   char exe[MAX_PATH] = `"`";`n   GetModuleFileNameA(NULL, exe, sizeof(exe));`n   const char *name = strrchr(exe, '\\');`n   return name && !_stricmp(name + 1, `"dwm.exe`");`n}`nstatic inline int mw_level(void);`nstatic inline bool`nmw_d3d100(void)`n{`n   return getenv(`"MW_D3D100`") || (mw_in_dwm() && !mw_level());`n}")
           $ad = "mesa\src\gallium\frontends\d3d10umd\Adapter.cpp"
           $c = (Get-Content $ad -Raw).Replace("`r`n", "`n")
           $c = Once $c "static HRESULT APIENTRY`nGetSupportedVersions(" 1 "Adapter.cpp"
@@ -314,7 +314,7 @@ jobs:
           $c = Once $c $a 1 "Device.cpp"
           $c = $c.Replace($a, "   extern void mw_sh_end(Device *dev);`n   mw_sh_end(pDevice);`n$a")
           $c = Once $c "return DXGI_STATUS_NO_REDIRECTION;" 1 "Device.cpp"
-          $c = $c.Replace("return DXGI_STATUS_NO_REDIRECTION;", "return mw_d3d100() ? DXGI_STATUS_NO_REDIRECTION : S_OK;")
+          $c = $c.Replace("return DXGI_STATUS_NO_REDIRECTION;", "return mw_in_dwm() ? DXGI_STATUS_NO_REDIRECTION : S_OK;")
           $c = $c.Replace("`r`n", "`n")
           $c = Once $c "void APIENTRY`nCheckFormatSupport(" 1 "Device.cpp"
           $c = $c.Replace("void APIENTRY`nCheckFormatSupport(", (Get-Content tools\gpu\umd\mesa\mw_msaa.inc -Raw) + "`nvoid APIENTRY`nCheckFormatSupport(")
@@ -425,9 +425,9 @@ jobs:
           $c = Once $c "   D3D11_0_7_DDI_SUPPORTED,`n#endif`n};" 1 "Adapter.cpp"
           $c = $c.Replace("   D3D11_0_7_DDI_SUPPORTED,`n#endif`n};", "   D3D11_0_7_DDI_SUPPORTED,`n#endif`n   D3D11_1_DDI_SUPPORTED,   /* the last one: mw_versions */`n};")
           $c = Once $c "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);" 1 "Adapter.cpp"
-          $c = $c.Replace("return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);", "return mw_d3d100() && !mw_d3d111() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions) - !mw_d3d111();")
+          $c = $c.Replace("return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);", "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions) - !mw_d3d111();")
           $c = Once $c "   memset(pData->pData, 0, pData->DataSize);" 1 "Adapter.cpp"
-          $c = $c.Replace("   memset(pData->pData, 0, pData->DataSize);", "   memset(pData->pData, 0, pData->DataSize);`n   if (mw_d3d111() && pData->Type == D3D11DDICAPS_3DPIPELINESUPPORT)`n      ((D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData)->Caps =`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |`n         (mw_d3d100() ? 0 : D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1)) |`n         (mw_caps11() ? D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) : 0);`n   if (mw_caps11() && pData->Type == D3D11DDICAPS_SHADER)`n      ((D3D11DDI_SHADER_CAPS *)pData->pData)->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;")
+          $c = $c.Replace("   memset(pData->pData, 0, pData->DataSize);", "   memset(pData->pData, 0, pData->DataSize);`n   if (mw_d3d111() && pData->Type == D3D11DDICAPS_3DPIPELINESUPPORT)`n      ((D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData)->Caps =`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |`n         (mw_caps11() ? D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) : 0);`n   if (mw_caps11() && pData->Type == D3D11DDICAPS_SHADER)`n      ((D3D11DDI_SHADER_CAPS *)pData->pData)->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;")
           Set-Content $ad $c
           $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
           $c = (Get-Content $dv -Raw).Replace("`r`n", "`n")
