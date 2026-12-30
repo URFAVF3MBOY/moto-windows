@@ -11,6 +11,7 @@ class CosKmAdapter;
 extern "C" {
 bool MwTryStart(ULONG value);
 void MwTryWorks(ULONG value);
+void MwTryAgain(void);
 bool MwTryStartVram(ULONG value);
 void MwTryWorksVram(ULONG value);
 extern ULONG g_MwVram;

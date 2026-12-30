@@ -945,8 +945,12 @@ void MwDisplay::CopyThread(PVOID)
     LONG dumps = 0;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 2);
     const ULONG64 began = KeQueryInterruptTime();
-    bool confirmed = !g_MwWddm24, vram = !g_MwVram, flips = !g_MwDirectFlip;
+    bool confirmed = !g_MwWddm24, vram = !g_MwVram, flips = !g_MwDirectFlip, again = false;
     for (;;) {
+        if (!again && s_frames >= 300 && KeQueryInterruptTime() - began > 400000000ull) {
+            again = true;
+            MwTryAgain();
+        }
         if (!flips && s_frames >= 300 && KeQueryInterruptTime() - began > 400000000ull) {
             flips = true;
             MwTryWorksFlip(g_MwDirectFlip);

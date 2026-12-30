@@ -59,10 +59,25 @@ static bool TryStart(ULONG value, ULONG slot)
 {
     if (!g_Log) return false;
     volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32 - slot * 16);
+    ULONG failed = 0;
     if (t[0] == 'YRTM' && t[1] == value && t[3] == ~(t[1] ^ t[2])) {
-        if (t[2] == 1 || t[2] == 3) { TryPut(value, 3, slot); return false; }
+        const ULONG state = t[2] & 0xff;
+        failed = t[2] >> 8;
+        if (state == 1) TryPut(value, 3 | (failed + 1) << 8, slot);
+        if (state == 1 || state == 3) return false;
+        if (state == 2) failed = 0;
     }
-    return TryPut(value, 1, slot);
+    return TryPut(value, 1 | failed << 8, slot);
+}
+extern "C" void MwTryAgain(void)
+{
+    if (!g_Log) return;
+    for (ULONG slot = 0; slot < 3; slot++) {
+        volatile ULONG *t = (volatile ULONG *)(g_Log + LOG_SIZE - 32 - slot * 16);
+        if (t[0] != 'YRTM' || t[3] != ~(t[1] ^ t[2]) || (t[2] & 0xff) != 3 || t[2] >> 8 >= 3) continue;
+        TryPut(t[1], 4 | (t[2] & ~0xffu), slot);
+        MwLog("gpu: setting %u was off at this start (%u failed): the next start tries it again\n", slot, t[2] >> 8);
+    }
 }
 extern "C" bool MwTryStart(ULONG value) { return TryStart(value, 0); }
 extern "C" bool MwTryStartVram(ULONG value) { return TryStart(value, 1); }
