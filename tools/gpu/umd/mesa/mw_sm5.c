@@ -93,6 +93,8 @@ struct tr {
    struct { uint8_t lo, hi; } range_in[32], range_out[32];
    struct ctl ctl[64];
    unsigned depth, dead;
+   const uint32_t *label[256];
+   unsigned calls, base;
    bool is_dead, has_ret, patch_phase, position_in, topology_point;
    unsigned phase_op, inst;
    float max_factor;
@@ -1214,6 +1216,55 @@ no_case(struct tr *t, struct ctl *c)
    return r;
 }
 
+static bool flow(struct tr *t, const struct ins *i, const uint32_t *next);
+static void translate(struct tr *t, const struct ins *i);
+
+static void
+call(struct tr *t, const struct opnd *o)
+{
+   const uint32_t *p = t->label[o->ix[0].imm & 255];
+   const unsigned base = t->base;
+   if (!p || t->calls >= 16) {
+      say(t, "sm5: call of subroutine %u not translated", o->ix[0].imm);
+      t->map->unsupported = true;
+      return;
+   }
+   nir_loop *l = nir_push_loop(&t->b);
+   t->calls++;
+   t->base = t->depth;
+   t->is_dead = false;
+   while (p < t->end) {
+      struct ins i;
+      p = read_ins(t, p, &i);
+      if (i.op == O_LABEL || (i.op == O_RET && t->depth == t->base && !(t->is_dead && t->dead)))
+         break;
+      if (!flow(t, &i, p) && !t->is_dead)
+         translate(t, &i);
+   }
+   if (!nir_block_ends_in_jump(nir_cursor_current_block(t->b.cursor)))
+      nir_jump(&t->b, nir_jump_break);
+   nir_pop_loop(&t->b, l);
+   t->calls--;
+   t->base = base;
+   t->is_dead = false;
+}
+
+static void
+back(struct tr *t)
+{
+   if (!t->calls) {
+      finish(t);
+      return;
+   }
+   for (unsigned d = t->base; d < t->depth; d++) {
+      if (t->ctl[d].kind != C_IF) {
+         say(t, "sm5: return out of a loop in a subroutine");
+         t->map->unsupported = true;
+      }
+   }
+   nir_jump(&t->b, nir_jump_break);
+}
+
 static bool
 flow(struct tr *t, const struct ins *i, const uint32_t *next)
 {
@@ -1321,14 +1372,22 @@ flow(struct tr *t, const struct ins *i, const uint32_t *next)
       nir_pop_if(b, NULL);
       return true;
    case O_RET:
-      if (t->depth)
-         finish(t);
+      if (t->depth || t->calls)
+         back(t);
       t->is_dead = true;
       t->dead = 0;
       return true;
    case O_RETC:
       nir_push_if(b, test(t, i, 0));
-      finish(t);
+      back(t);
+      nir_pop_if(b, NULL);
+      return true;
+   case O_CALL:
+      call(t, &i->o[0]);
+      return true;
+   case O_CALLC:
+      nir_push_if(b, test(t, i, 0));
+      call(t, &i->o[1]);
       nir_pop_if(b, NULL);
       return true;
    default:
@@ -1674,6 +1733,7 @@ mw_sm5_to_nir(struct pipe_screen *screen, const struct mw_sm5_in *in, struct mw_
          if (nph)
             ph[nph - 1].count = w;
          break;
+      case O_LABEL: t->label[i.o[0].ix[0].imm & 255] = p; break;
       case D_OUTPUT_CONTROL_POINT_COUNT: map->hs_cp = f; break;
       case D_TESS_DOMAIN: t->domain = f & 3; break;
       case D_TESS_PARTITIONING: map->hs_spacing = f & 7; break;

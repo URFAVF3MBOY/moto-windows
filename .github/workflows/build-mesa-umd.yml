@@ -385,6 +385,30 @@ jobs:
           $c = Once (Get-Content $st -Raw) "   BOOL vbuffers_changed;" 1 "State.h"
           $c = Once $c "   struct pipe_stream_output_target *so_target;" 1 "State.h"
           Set-Content $st ($c.Replace("   BOOL vbuffers_changed;", "   BOOL vbuffers_changed;`n   struct l5 *l5;").Replace("   struct pipe_stream_output_target *so_target;", "   struct pipe_stream_output_target *so_target;`n   UINT mw_stride;") + "`nstatic inline bool`nmw_caps11(void)`n{`n   const char *e = getenv(`"MW_D3D111`");`n   return mw_d3d111() && e && !strcmp(e, `"11`");`n}")
+          $c = Once (Get-Content $st -Raw) "   UINT mw_stride;" 1 "State.h"
+          $c = $c.Replace("   UINT mw_stride;", "   UINT mw_stride;`n   struct mw_bc *bc;")
+          Set-Content $st ($c + "`n" + (Get-Content tools\gpu\umd\mesa\mw_bcfmt.inc -Raw))
+          $c = (Get-Content "$fe\Format.cpp" -Raw).Replace("`r`n", "`n")
+          $c = Once $c "   case DXGI_FORMAT_BC1_TYPELESS:" 1 "Format.cpp"
+          Set-Content "$fe\Format.cpp" $c.Replace("   case DXGI_FORMAT_BC1_TYPELESS:", "   case DXGI_FORMAT_BC6H_TYPELESS:`n   case DXGI_FORMAT_BC6H_UF16:`n      return PIPE_FORMAT_BPTC_RGB_UFLOAT;`n   case DXGI_FORMAT_BC6H_SF16:`n      return PIPE_FORMAT_BPTC_RGB_FLOAT;`n   case DXGI_FORMAT_BC7_TYPELESS:`n   case DXGI_FORMAT_BC7_UNORM:`n      return PIPE_FORMAT_BPTC_RGBA_UNORM;`n   case DXGI_FORMAT_BC7_UNORM_SRGB:`n      return PIPE_FORMAT_BPTC_SRGBA;`n   case DXGI_FORMAT_BC1_TYPELESS:")
+          $c = (Get-Content "$fe\Shader.cpp" -Raw).Replace("`r`n", "`n")
+          $c = Once $c "   format = FormatTranslate(pCreateSRView->Format, false);" 2 "Shader.cpp"
+          Set-Content "$fe\Shader.cpp" $c.Replace("   format = FormatTranslate(pCreateSRView->Format, false);", "   format = mw_bc_plain(FormatTranslate(pCreateSRView->Format, false));")
+          $c = (Get-Content "$fe\Resource.cpp" -Raw).Replace("`r`n", "`n")
+          foreach ($e in @(
+             @("void APIENTRY`nCreateResource_orig(", "", "inc"),
+             @("   templat.width0     = ", "   const enum pipe_format mw_was = templat.format;`n   templat.format = mw_bc_plain(templat.format);`n", ""),
+             @("   if (pCreateResource->pInitialDataUP) {`n      if (pResource->buffer) {", "   if (templat.format != mw_was)`n      mw_bc_make(pResource, mw_was);`n   if (pResource->bc) {`n      for (UINT i = 0; pCreateResource->pInitialDataUP && i < pResource->NumSubResources; i++) {`n         unsigned level;`n         struct pipe_box box;`n         subResourceBox(pResource->resource, i, &level, &box);`n         mw_bc_put(pipe, pResource, level, box, (const uint8_t *)pCreateResource->pInitialDataUP[i].pSysMem,`n                   pCreateResource->pInitialDataUP[i].SysMemPitch, pCreateResource->pInitialDataUP[i].SysMemSlicePitch);`n      }`n   } else ", ""),
+             @("   free(pResource->transfers);", "   mw_bc_free(pResource);`n", ""),
+             @("   unsigned usage;`n   switch (DDIMap) {", "   if (pResource->bc) {`n      if (!mw_bc_map(pResource, SubResource, pMappedSubResource))`n         SetError(hDevice, E_OUTOFMEMORY);`n      return;`n   }`n", ""),
+             @("   if (pResource->transfers[SubResource]) {`n      if (pResource->buffer) {", "   if (pResource->bc) {`n      mw_bc_unmap(pipe, pResource, SubResource);`n      return;`n   }`n", ""),
+             @("   if (areResourcesCompatible(src_resource, dst_resource)) {", "   mw_bc_clip(pSrcResource, src_level, &src_box);`n", ""),
+             @("   struct pipe_transfer *transfer;`n   void *map;`n   if (pDstResource->buffer) {", "   if (pDstResource->bc) {`n      mw_bc_put(pipe, pDstResource, level, box, (const uint8_t *)pSysMemUP, RowPitch, DepthPitch);`n      return;`n   }`n", ""))) {
+             $c = Once $c $e[0] 1 "Resource.cpp"
+             $ins = if ($e[2]) { (Get-Content tools\gpu\umd\mesa\mw_bc.inc -Raw) + "`n" } else { $e[1] }
+             $c = $c.Replace($e[0], $ins + $e[0])
+          }
+          Set-Content "$fe\Resource.cpp" $c
           $rc = Get-Content "$fe\Resource.cpp" -Raw
           $rc = Once $rc "   if (flags & D3D10_DDI_BIND_PRESENT)" 1 "Resource.cpp"
           Set-Content "$fe\Resource.cpp" $rc.Replace("   if (flags & D3D10_DDI_BIND_PRESENT)", "   if (flags & D3D11_DDI_BIND_UNORDERED_ACCESS)`n      bind |= PIPE_BIND_SHADER_IMAGE;`n`n   if (flags & D3D10_DDI_BIND_PRESENT)")
