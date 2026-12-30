@@ -99,6 +99,10 @@ jobs:
           $t = "mesa\src\gallium\frontends\d3d10umd\ShaderTGSI.c"
           $c = Get-Content $t -Raw
           function Once($c, $o, $n, $what) { $k = ([regex]::Matches($c, [regex]::Escape($o))).Count; if ($k -ne $n) { throw "${what}: '$o' found $k times" }; $c }
+          $ra = "mesa\src\gallium\frontends\d3d10umd\Rasterizer.cpp"
+          $o = "   state.depth_clamp = 1;"
+          $q = (Once (Get-Content $ra -Raw) $o 1 "Rasterizer.cpp").Replace($o, "   state.depth_clamp = pRasterizerDesc->DepthClipEnable ? 0 : 1;")
+          Set-Content $ra $q -NoNewline
           $sp = "mesa\src\gallium\frontends\d3d10umd\ShaderParse.c"
           $q = (Get-Content $sp -Raw).Replace("`r`n", "`n")
           $o = "      assert(!DECODE_IS_D3D10_SB_OPERAND_EXTENDED(*curr));`n"
