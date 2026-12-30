@@ -99,6 +99,17 @@ jobs:
           $t = "mesa\src\gallium\frontends\d3d10umd\ShaderTGSI.c"
           $c = Get-Content $t -Raw
           function Once($c, $o, $n, $what) { $k = ([regex]::Matches($c, [regex]::Escape($o))).Count; if ($k -ne $n) { throw "${what}: '$o' found $k times" }; $c }
+          $sp = "mesa\src\gallium\frontends\d3d10umd\ShaderParse.c"
+          $q = (Get-Content $sp -Raw).Replace("`r`n", "`n")
+          $o = "      assert(!DECODE_IS_D3D10_SB_OPERAND_EXTENDED(*curr));`n"
+          $q = (Once $q $o 1 "ShaderParse.c").Replace($o, "      unsigned more = *curr >> 31;`n")
+          $o = "      parse_operand(&curr, &opcode->dst[i].base);`n"
+          $q = (Once $q $o 1 "ShaderParse.c").Replace($o, $o + "      while (more)`n         more = *curr++ >> 31;`n")
+          $o = "   assert(!DECODE_IS_D3D10_SB_OPERAND_EXTENDED(**curr));`n"
+          $q = (Once $q $o 1 "ShaderParse.c").Replace($o, "   const unsigned ext = **curr >> 31;`n")
+          $o = "      (*curr)++;`n      operand->index[0].imm = **curr;`n"
+          $q = (Once $q $o 2 "ShaderParse.c").Replace($o, "      *curr += 1 + ext;`n      operand->index[0].imm = **curr;`n")
+          Set-Content $sp $q
           $c = Once $c "struct Shader_xlate {" 1 "ShaderTGSI"
           $c = $c.Replace("struct Shader_xlate {", "#define MW_TEX_SLOTS 32`nstruct Shader_xlate {`n   unsigned char mw_tex_samp[MW_TEX_SLOTS];`n   int mw_tex_conflict;`n   unsigned char mw_ret[SHADER_MAX_RESOURCES], mw_declared[SHADER_MAX_RESOURCES], mw_win_decl[MW_TEX_SLOTS], mw_win_int;")
           $c = Once $c "         sx.resources[res_index].target = target;" 1 "ShaderTGSI"
