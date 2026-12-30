@@ -60,7 +60,7 @@ mw_nv12_create(D3D10DDI_HDEVICE d, const D3D11DDIARG_CREATERESOURCE *a, D3D10DDI
       up = (D3D10_DDIARG_SUBRESOURCE_UP *)malloc(a->ArraySize * sizeof(*up));
       for (UINT i = 0; up && i < a->ArraySize; i++) {
          up[i] = a->pInitialDataUP[i];
-         up[i].pSysMem = (const char *)up[i].pSysMem + (size_t)up[i].SysMemPitch * n->h;
+         up[i].pSysMem = (char *)up[i].pSysMem + (size_t)up[i].SysMemPitch * n->h;
       }
       b.pInitialDataUP = up;
    }
@@ -299,7 +299,7 @@ struct mwv_pic {
 struct mwv_qm { UCHAR q4[6][16], q8[2][64]; };
 struct mwv_slice { UINT at, bytes; USHORT chop; };
 #pragma pack(pop)
-STATIC_ASSERT(sizeof(struct mwv_slice) == 10);
+static_assert(sizeof(struct mwv_slice) == 10, "DXVA_Slice_H264_Short");
 
 static unsigned
 mwv_sps(uint8_t *to, const struct mwv_pic *p)
