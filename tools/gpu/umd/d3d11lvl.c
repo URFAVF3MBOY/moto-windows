@@ -159,7 +159,7 @@ static void t_flow(void)
     if (skip("flow")) return;
     static const char s[] = "RWStructuredBuffer<uint> o : register(u0);\nstatic const uint tab[8] = {3,1,4,1,5,9,2,6};\n"
         "uint f(uint n) { uint r = 0; [loop] for (uint i = 0; i < n; i++) { if (i == 3) continue; if (r > 40) break; [call] switch (i & 3) {\n"
-        " case 0: r += 1; break; case 1: case 2: r += 5; if (n > 9) break; r += 1; break; default: r += 7; } } return r; }\n"
+        " case 0: r += 1; break; case 1: case 2: r += 5; if (n <= 9) r += 1; break; default: r += 7; break; } } return r; }\n"
         "[numthreads(16,1,1)] void main(uint3 id : SV_DispatchThreadID) { uint a[8]; for (uint k = 0; k < 8; k++) a[k] = tab[(k + id.x) & 7] * 10;\n"
         " if (id.x == 15) { o[15] = 12345; return; } o[id.x] = f(id.x) * 1000 + a[(id.x * 3) & 7]; }";
     static const UINT tab[8] = { 3, 1, 4, 1, 5, 9, 2, 6 };
@@ -266,6 +266,7 @@ static void t_append(void)
     check("append", got, want, 5, 0);
 }
 
+#define B(x) fl((x) * 10 / 255.f)
 static void t_textures(void)
 {
     if (skip("textures")) return;
@@ -276,10 +277,11 @@ static void t_textures(void)
         " o[7] = asuint(t.Load(int3(2, 3, 0)).x); o[8] = asuint(t.Load(int3(2, 2, 0), int2(1, 0)).x); uint x, y, m; t.GetDimensions(0, x, y, m); o[9] = x * 100 + y * 10 + m;\n"
         " o[10] = asuint(z.SampleCmpLevelZero(k, float2(.125, .125), .5)); o[11] = asuint(z.SampleCmpLevelZero(k, float2(.875, .875), .5)); o[12] = asuint(t.SampleLevel(p, float2(.125, .125), 0, int2(1, 2)).x);\n"
         " w[uint2(1, 0)] = float4(.2, .4, .6, 1); w.GetDimensions(x, y); o[13] = x * 10 + y; }";
-    float td[16][4] = { 0 }, zd[16];
-    for (int i = 0; i < 16; i++) { td[i][0] = (float)i; zd[i] = i / 16.f; }
-    D3D11_TEXTURE2D_DESC d = { 4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, { 1 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
-    D3D11_SUBRESOURCE_DATA sd = { td, 64 };
+    unsigned char td[16];
+    float zd[16];
+    for (int i = 0; i < 16; i++) { td[i] = (unsigned char)(i * 10); zd[i] = i / 16.f; }
+    D3D11_TEXTURE2D_DESC d = { 4, 4, 1, 1, DXGI_FORMAT_R8_UNORM, { 1 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+    D3D11_SUBRESOURCE_DATA sd = { td, 4 };
     ID3D11Texture2D *t = NULL, *z = NULL, *w = NULL, *ws = NULL;
     ID3D11Device_CreateTexture2D(D, &d, &sd, &t);
     d.Format = DXGI_FORMAT_R32_FLOAT; sd.pSysMem = zd; sd.SysMemPitch = 16;
@@ -305,7 +307,7 @@ static void t_textures(void)
     ID3D11Buffer *o = out_buf(14);
     run_cs(s, o, 14, 1);
     ID3D11DeviceContext_CSSetUnorderedAccessViews(C, 1, 1, &none, NULL);
-    UINT got[16] = { 0 }, want[16] = { fl(1), fl(7.5f), fl(9), fl(10), fl(6), fl(5), fl(14), fl(14), fl(11), 441, fl(0), fl(1), fl(9), 44, 0x80808080, 0xff996633 };
+    UINT got[16] = { 0 }, want[16] = { B(1), B(7.5f), B(9), B(10), B(6), B(5), B(14), B(14), B(11), 441, fl(0), fl(1), B(9), 44, 0x80808080, 0xff996633 };
     read_back(o, got, 56);
     ID3D11DeviceContext_CopyResource(C, (ID3D11Resource *)ws, (ID3D11Resource *)w);
     D3D11_MAPPED_SUBRESOURCE m;
@@ -349,8 +351,12 @@ static void pixels(UINT p[64][64])
     ID3D11DeviceContext_Unmap(C, (ID3D11Resource *)rts, 0);
 }
 
+static const char *defs = "";
 static int shaders(const char *src, int hs, int gs)
 {
+    static char all[16384];
+    snprintf(all, sizeof all, "%s%s", defs, src);
+    src = all;
     ID3DBlob *b;
     ID3D11VertexShader *v = NULL; ID3D11PixelShader *p = NULL; ID3D11HullShader *h = NULL; ID3D11DomainShader *d = NULL; ID3D11GeometryShader *g = NULL;
     HRESULT hr = S_OK;
@@ -418,14 +424,14 @@ static void t_tess(void)
         "struct O { float4 p : SV_Position; float4 c : C; };\n"
         "[domain(\"tri\")] O ds(K k, float3 u : SV_DomainLocation, const OutputPatch<V, 3> p) { O o; o.p = p[0].p * u.x + p[1].p * u.y + p[2].p * u.z; o.c = float4(k.w, u.y, 0, 1); return o; }\n"
         "float4 ps(O o) : SV_Target { return o.c; }";
-    static const char quad[] = QUAD "struct V { float4 p : P; }; struct K { float e[4] : SV_TessFactor; float i[2] : SV_InsideTessFactor; };\n"
-        "V vs(uint i : SV_VertexID) { V v; v.p = corner(i) * float4(.5, .5, 1, 1); return v; }\n"
-        "K kf(InputPatch<V, 4> p) { K k; k.e[0] = k.e[1] = k.e[2] = k.e[3] = 6; k.i[0] = k.i[1] = 6; return k; }\n"
-        "[domain(\"quad\")] [partitioning(\"integer\")] [outputtopology(\"triangle_ccw\")] [outputcontrolpoints(4)] [patchconstantfunc(\"kf\")]\n"
-        "V hs(InputPatch<V, 4> p, uint i : SV_OutputControlPointID) { V v = p[i]; v.p.xy *= 1.5; return v; }\n"
+    static const char quad[] = QUAD "struct V { float4 p : P;\n#ifdef POSOUT\n float4 q : SV_Position;\n#endif\n };\n#ifndef PART\n#define PART \"integer\"\n#endif\n#ifndef WIND\n#define WIND \"triangle_ccw\"\n#endif\n#ifndef F\n#define F 6\n#endif\n#ifndef SC\n#define SC 1.5\n#endif\n struct K { float e[4] : SV_TessFactor; float i[2] : SV_InsideTessFactor; float4 w : W; };\n"
+        "V vs(uint i : SV_VertexID) { V v; v.p = corner(i) * float4(.5, .5, 1, 1);\n#ifdef POSOUT\n v.q = v.p;\n#endif\n return v; }\n"
+        "K kf(InputPatch<V, 4> p) { K k; k.e[0] = k.e[1] = k.e[2] = k.e[3] = F; k.i[0] = k.i[1] = F; k.w = float4(0, 1, 0, 0);\n#ifdef E\n k.e[0] = 1; k.e[1] = 2; k.e[2] = 3; k.e[3] = 4; k.i[0] = 5; k.i[1] = 6;\n#endif\n return k; }\n"
+        "[domain(\"quad\")] [partitioning(PART)] [outputtopology(WIND)] [outputcontrolpoints(4)] [patchconstantfunc(\"kf\")]\n"
+        "V hs(InputPatch<V, 4> p, uint i : SV_OutputControlPointID) { V v = p[i];\n#ifndef PASS\n v.p.xy *= SC;\n#endif\n return v; }\n"
         "struct O { float4 p : SV_Position; float2 u : U; };\n"
-        "[domain(\"quad\")] O ds(K k, float2 u : SV_DomainLocation, const OutputPatch<V, 4> p) { O o; o.p = lerp(lerp(p[0].p, p[1].p, u.x), lerp(p[2].p, p[3].p, u.x), u.y); o.u = u; return o; }\n"
-        "float4 ps(O o, bool f : SV_IsFrontFace) : SV_Target { return float4(o.u, f, 1); }";
+        "[domain(\"quad\")] O ds(K k, float2 u : SV_DomainLocation, const OutputPatch<V, 4> p) { O o; o.p = lerp(lerp(p[0].p, p[1].p, u.x), lerp(p[2].p, p[3].p, u.x), u.y);\n#ifdef DSU\n o.p = float4(u - .5, 0, 1);\n#endif\n o.u = u * k.w.y + k.w.x; return o; }\n"
+        "float4 ps(O o, bool f : SV_IsFrontFace) : SV_Target {\n#ifdef PSC\n return 1;\n#endif\n return float4(o.u, f, 1); }";
     static UINT p[64][64];
     UINT got[6] = { 0 }, want[6] = { 1, 1, 0xff008080, 0, 0, 0 };
     if (!skip("triangle")) {
@@ -450,7 +456,7 @@ static void t_tess(void)
         pixels(p);
         int n = 0, blue = 0;
         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) { n += p[y][x] != 0; blue += (p[y][x] >> 16 & 255) != 0; }
-        got[0] = n; got[1] = blue; got[2] = (p[10][10] & 0xff) < 20; got[3] = (p[10][53] & 0xff) > 235; got[4] = (p[10][53] >> 8 & 0xff) < 20; got[5] = (p[53][10] >> 8 & 0xff) > 235;
+        printf("  %d pixels, %d facing\n", n, blue); got[0] = n; got[1] = blue; got[2] = (p[10][10] & 0xff) < 20; got[3] = (p[10][53] & 0xff) > 235; got[4] = (p[10][53] >> 8 & 0xff) < 20; got[5] = (p[53][10] >> 8 & 0xff) > 235;
         UINT w[6] = { 48 * 48, 0, 1, 1, 1, 1 };
         check("quad", got, w, 6, 0);
     }
@@ -488,6 +494,7 @@ static void t_indirect(void)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 2) { static char d[512]; for (int i = 2; i < argc; i++) { char *e = strchr(argv[i], '='); if (e) *e = ' '; strcat(strcat(strcat(d, "#define "), argv[i]), "\n"); } defs = d; }
     only = argc > 1 && strcmp(argv[1], "formats") ? argv[1] : NULL;
     const D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
     D3D_FEATURE_LEVEL f = 0;

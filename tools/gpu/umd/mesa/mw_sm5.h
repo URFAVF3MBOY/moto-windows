@@ -29,6 +29,7 @@ struct mw_sm5_map {
    uint32_t cbs;
    const uint32_t *icb;
    uint32_t icb_dwords;
+   uint8_t hs_patch;
    uint8_t hs_cp, hs_spacing, hs_prim;
    uint32_t shared_size, group[3];
    bool unsupported;
@@ -38,7 +39,7 @@ struct mw_sm5_in {
    const uint32_t *code;
    const struct mw_sig *in, *out, *patch;
    unsigned nin, nout, npatch;
-   uint8_t hs_cp, hs_spacing, hs_prim;
+   uint8_t hs_patch, hs_cp, hs_spacing, hs_prim;
    void (*log)(const char *text);
    bool dump;
 };

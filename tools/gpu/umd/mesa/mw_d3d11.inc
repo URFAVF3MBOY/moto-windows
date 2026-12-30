@@ -9,7 +9,7 @@
 
 enum { L5_VIEWS = 128, L5_UAVS = 64, L5_CBS = 14, L5_AT = 256 };
 
-struct l5_variant { uint8_t cp, spacing, prim; void *cso; };
+struct l5_variant { uint8_t cp, spacing, prim, patch; void *cso; };
 
 struct l5_shader {
    Shader base;
@@ -79,7 +79,7 @@ l5_sig(struct mw_sig *to, const E *from, UINT n)
 }
 
 static void *
-l5_compile(Device *dev, struct l5_shader *sh, unsigned cp, unsigned spacing, unsigned prim)
+l5_compile(Device *dev, struct l5_shader *sh, const struct mw_sm5_map *hs)
 {
    struct pipe_context *pipe = dev->pipe;
    struct mw_sm5_in in;
@@ -91,9 +91,12 @@ l5_compile(Device *dev, struct l5_shader *sh, unsigned cp, unsigned spacing, uns
    in.nin = sh->nin;
    in.nout = sh->nout;
    in.npatch = sh->npatch;
-   in.hs_cp = cp;
-   in.hs_spacing = spacing;
-   in.hs_prim = prim;
+   if (hs) {
+      in.hs_cp = hs->hs_cp;
+      in.hs_spacing = hs->hs_spacing;
+      in.hs_prim = hs->hs_prim;
+      in.hs_patch = hs->hs_patch;
+   }
    in.log = l5_log;
    in.dump = getenv("MW_SM5DUMP") != NULL;
    struct nir_shader *nir = mw_sm5_to_nir(pipe->screen, &in, &sh->map);
@@ -141,7 +144,7 @@ l5_built(D3D10DDI_HDEVICE d, struct l5_shader *sh)
 {
    if (!sh->code)
       return;
-   sh->base.handle = l5_compile(CastDevice(d), sh, 0, 0, 0);
+   sh->base.handle = l5_compile(CastDevice(d), sh, NULL);
    if (!sh->base.handle)
       mw_log("level 11: shader of stage %u not made", sh->stage);
 }
@@ -440,7 +443,8 @@ l5_tess(Device *dev, struct l5 *l)
    }
    void *cso = NULL;
    for (unsigned i = 0; i < ds->nvar && !cso; i++)
-      if (ds->var[i].cp == hs->map.hs_cp && ds->var[i].spacing == hs->map.hs_spacing && ds->var[i].prim == hs->map.hs_prim)
+      if (ds->var[i].cp == hs->map.hs_cp && ds->var[i].spacing == hs->map.hs_spacing && ds->var[i].prim == hs->map.hs_prim &&
+          ds->var[i].patch == hs->map.hs_patch)
          cso = ds->var[i].cso;
    if (!cso && ds->code) {
       const unsigned n = ds->nvar < ARRAY_SIZE(ds->var) ? ds->nvar++ : ARRAY_SIZE(ds->var) - 1;
@@ -452,7 +456,8 @@ l5_tess(Device *dev, struct l5 *l)
       v->cp = hs->map.hs_cp;
       v->spacing = hs->map.hs_spacing;
       v->prim = hs->map.hs_prim;
-      cso = v->cso = l5_compile(dev, ds, v->cp, v->spacing, v->prim);
+      v->patch = hs->map.hs_patch;
+      cso = v->cso = l5_compile(dev, ds, &hs->map);
       l->s[PIPE_SHADER_TESS_EVAL].dirty = DIRTY_ALL;
       l->ds = NULL;
    }

@@ -551,8 +551,12 @@ store_patch(struct tr *t)
    for (unsigned r = 0; r < 32; r++) {
       if (!t->pcv[r])
          continue;
+      if (t->map->hs_patch + r > 31) {
+         say(t, "sm5: no room for patch value %u", r);
+         continue;
+      }
       nir_variable *v = nir_variable_create(t->s, nir_var_shader_out, glsl_vec4_type(), ralloc_asprintf(t->s, "patch%u", r));
-      v->data.location = VARYING_SLOT_PATCH0 + r;
+      v->data.location = VARYING_SLOT_PATCH0 + t->map->hs_patch + r;
       v->data.driver_location = r;
       v->data.patch = true;
       nir_store_var(b, v, nir_load_var(b, t->pcv[r]), 0xf);
@@ -601,7 +605,7 @@ input_1d(struct tr *t, const struct ins *i)
    nir_def *v = NULL;
    if (o->type == T_PATCH) {
       nir_variable *p = nir_variable_create(t->s, nir_var_shader_in, glsl_vec4_type(), ralloc_asprintf(t->s, "patch%u", r));
-      p->data.location = VARYING_SLOT_PATCH0 + r;
+      p->data.location = VARYING_SLOT_PATCH0 + ((t->in->hs_patch + r) & 31);
       p->data.driver_location = r;
       p->data.patch = true;
       if (!t->inv[r])
@@ -1704,6 +1708,8 @@ mw_sm5_to_nir(struct pipe_screen *screen, const struct mw_sm5_in *in, struct mw_
 
    if (stage == MESA_SHADER_TESS_CTRL) {
       s->info.tess.tcs_vertices_out = map->hs_cp ? map->hs_cp : 1;
+      for (unsigned i = 0; i < in->nout; i++)
+         map->hs_patch = MAX2(map->hs_patch, (in->out[i].reg & 31) + 1);
    } else if (stage == MESA_SHADER_TESS_EVAL) {
       s->info.tess._primitive_mode = t->domain == 1 ? TESS_PRIMITIVE_ISOLINES : t->domain == 2 ? TESS_PRIMITIVE_TRIANGLES : TESS_PRIMITIVE_QUADS;
       s->info.tess.spacing = in->hs_spacing == 3 ? TESS_SPACING_FRACTIONAL_ODD : in->hs_spacing == 4 ? TESS_SPACING_FRACTIONAL_EVEN : TESS_SPACING_EQUAL;
