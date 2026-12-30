@@ -372,6 +372,36 @@ jobs:
           $c = $c.Replace("   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;", "   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;`n   { extern void mw_hook_device_funcs(D3D10DDI_DEVICEFUNCS *); mw_hook_device_funcs(pDeviceFuncs); }")
           Set-Content $dv $c
           Select-String -Path $dv -Pattern 'mw_hook_device_funcs'
+          $di = "mesa\src\gallium\frontends\d3d10umd\DriverIncludes.h"
+          $c = Get-Content $di -Raw
+          $c = Once $c "#define D3D10DDI_MINOR_HEADER_VERSION 2" 1 "DriverIncludes.h"
+          Set-Content $di $c.Replace("#define D3D10DDI_MINOR_HEADER_VERSION 2", "#define D3D10DDI_MINOR_HEADER_VERSION 2`n#define D3D11DDI_MINOR_HEADER_VERSION 3").Replace("#include <d3d10_1.h>", "#include <d3d11_1.h>")
+          $st = "mesa\src\gallium\frontends\d3d10umd\State.h"
+          Add-Content $st "`nstatic inline bool`nmw_d3d111(void)`n{`n   return !mw_d3d100() && getenv(`"MW_D3D111`");`n}"
+          $ad = "mesa\src\gallium\frontends\d3d10umd\Adapter.cpp"
+          $c = (Get-Content $ad -Raw).Replace("`r`n", "`n")
+          $c = Once $c "   D3D11_0_7_DDI_SUPPORTED,`n#endif`n};" 1 "Adapter.cpp"
+          $c = $c.Replace("   D3D11_0_7_DDI_SUPPORTED,`n#endif`n};", "   D3D11_0_7_DDI_SUPPORTED,`n#endif`n   D3D11_1_DDI_SUPPORTED,   /* the last one: mw_versions */`n};")
+          $c = Once $c "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);" 1 "Adapter.cpp"
+          $c = $c.Replace("return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions);", "return mw_d3d100() ? 3 : ARRAYSIZE(SupportedDDIInterfaceVersions) - !mw_d3d111();")
+          $c = Once $c "   memset(pData->pData, 0, pData->DataSize);" 1 "Adapter.cpp"
+          $c = $c.Replace("   memset(pData->pData, 0, pData->DataSize);", "   memset(pData->pData, 0, pData->DataSize);`n   if (mw_d3d111() && pData->Type == D3D11DDICAPS_3DPIPELINESUPPORT)`n      ((D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData)->Caps =`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |`n         D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);")
+          Set-Content $ad $c
+          $dv = "mesa\src\gallium\frontends\d3d10umd\Device.cpp"
+          $c = (Get-Content $dv -Raw).Replace("`r`n", "`n")
+          $o = "extern `"C`" unsigned mw_umd_flags(void);"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, (Get-Content tools\gpu\umd\mesa\mw_d3d111.inc -Raw).Replace("`r`n", "`n") + "`n" + $o)
+          $o = "   case D3D10_1_7_DDI_INTERFACE_VERSION:`n#endif`n      break;"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, "   case D3D10_1_7_DDI_INTERFACE_VERSION:`n#endif`n   case D3D11_1_DDI_INTERFACE_VERSION:`n      break;")
+          $o = "   D3D10DDI_DEVICEFUNCS *pDeviceFuncs = pCreateData->pDeviceFuncs;"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, "   const bool d111 = mw_is_111(pCreateData->Interface);`n   D3D10_1DDI_DEVICEFUNCS t10;`n   memset(&t10, 0, sizeof t10);`n   D3D10DDI_DEVICEFUNCS *pDeviceFuncs = d111 ? (D3D10DDI_DEVICEFUNCS *)&t10 : pCreateData->pDeviceFuncs;")
+          $o = "   if (pCreateData->Interface == D3D10_1_DDI_INTERFACE_VERSION ||"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, "   if (d111 || pCreateData->Interface == D3D10_1_DDI_INTERFACE_VERSION ||")
+          $o = "*p10_1DeviceFuncs = pCreateData->p10_1DeviceFuncs;"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, "*p10_1DeviceFuncs = d111 ? &t10 : pCreateData->p10_1DeviceFuncs;")
+          $o = "      _Blt;`n"
+          $c = (Once $c $o 1 "Device.cpp").Replace($o, "      _Blt;`n   if (d111)`n      mw11_fill(pCreateData, &t10);`n")
+          Set-Content $dv $c
           $x = "mesa\src\gallium\frontends\d3d10umd\DxgiFns.cpp"
           $c = Get-Content $x -Raw
           $c = $c.Replace("_Present(DXGI_DDI_ARG_PRESENT *pPresentData)", "_Present_orig(DXGI_DDI_ARG_PRESENT *pPresentData)")
